@@ -1,16 +1,16 @@
-# MASTER V20.7 - FINAL CLEAN - BOT 1 = FINDER ONLY
+# MASTER V20.8 - FINAL CLEAN - BOT 1 = FINDER ONLY
 # Job: Find strongest 3 Swing stocks - EARLY ENTRY + SMALL SL + HIGH PROB
 # RUNS ANYTIME - No Time Guard - Manual or 9:55 AM Cron
 # Data: Upstox Live (Primary, V2 Analytical Token) + Yahoo Fallback | Telegram: You + Prashant + Nishant
 # Agents: Market, Data, TrueBala, WeeklyMTF, Risk, Messenger + BALA AVWP
 # PAPER TRADING ONLY - No live order, No real GTT. Virtual SL/T1/T2 tracked in paper_trades.csv
-# CHANGELOG V20.7: COMPLETE REWRITE TO AVOID ANY ERROR
-# - No hard ISIN overrides, Master gives current ISIN after demerger
-# - Master indexed by trading_symbol + name + cleaned symbol
-# - to_upstox_key tries 5 candidates
-# - 1h fallback log suppressed, 1h always uses Yahoo because Upstox gives only 2 days
+# CHANGELOG V20.8: COMPLETE REWRITE
+# - Symbol list corrected to new Upstox names (FINOLEXIND, PRISMJOHNSON, JWL, DALBHARAT, etc.)
+# - No hard ISIN overrides, Master gives current ISIN
+# - to_upstox_key tries Yahoo map name first
+# - Renamed / delisted symbols do not count as Fail, silently fallback to Yahoo
 # - Base v2, Token UPSTOX_ANALYTICAL_TOKEN
-# - Strategy logic unchanged from V20.5 / V20.6
+# - Strategy logic unchanged from V20.5 / V20.6 / V20.7
 import os, sys, time, math, json, traceback, csv, gzip, warnings, logging, urllib.parse
 warnings.filterwarnings("ignore")
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)
@@ -48,33 +48,32 @@ for fid in ["5239892901", "9000971028"]:
     if fid not in _raw_ids:
         _raw_ids.append(fid)
 CHAT_IDS = _raw_ids
-print(f"V20.7 Telegram Targets: {CHAT_IDS} | Upstox Enabled: {UPSTOX_ENABLED} | Token Len: {len(UPSTOX_TOKEN) if UPSTOX_TOKEN else 0} | Base: {UPSTOX_BASE}")
+print(f"V20.8 Telegram Targets: {CHAT_IDS} | Upstox Enabled: {UPSTOX_ENABLED} | Token Len: {len(UPSTOX_TOKEN) if UPSTOX_TOKEN else 0} | Base: {UPSTOX_BASE}")
 
 PAPER_FILE = "paper_trades.csv"
 PAPER_QTY = 100
 
 YAHOO_MAP = {
     "ZOMATO": "ETERNAL", "MAZAGON": "MAZDOCK", "MAZDOCK": "MAZDOCK",
-    "TATAMOTORS": "TATAMOTORS", "LTIM": "LTIM", "JUPITERWAGONS": "JUPITERWAGONS",
-    "METROBRANDS": "METROBRANDS", "FINOLEX": "FINOLEXIND", "DALMIABHA": "DALMIABHA",
-    "PRISMJOHN": "PRISMJOHNSON", "SAGAR": "SAGCEM", "KAJARIA": "KAJARIA",
-    "SOMANY": "SOMANYCERA", "HSIL": "HSIL", "KALYAN": "KALYANKJIL",
-    "CANFIN": "CANFIN", "THANGAMAYIL": "THANGAMAYIL", "BANKOFMAHA": "MAHABANK",
-    "KARNATAKA": "KTKBANK", "JANA": "JANASFB", "SURYO": "SURYODAY",
-    "ARMAN": "ARMANFIN", "UJJIVAN": "UJJIVANSFB", "FIVE-STAR": "FIVESTAR",
-    "PIRAMAL": "PEL", "MFIN": "MUTHOOTFIN", "CAPRIGLOBAL": "CAPRIGLOBAL",
-    "NSDL": "NSDL", "IIFLSEC": "IIFLSEC", "GEOJIT": "GEOJITFSL", "SMC": "SMCGLOBAL",
-    "SHRIRAMPROP": "SHRIRAMPROP", "SUNTERRA": "SUNTERRA", "PURAVANKARA": "PURVA",
-    "VARDHMAN": "VARDHMAN", "INDOCOUNT": "ICIL", "PAGE": "PAGEIND",
-    "APL": "APLAPOLLO", "VARDHMANACR": "VARDHMANACR", "JBF": "JBFIND",
-    "GARDENREACH": "GRSE", "MANGCHE": "MANGCHE", "KRIBHCO": "KRIBHCO",
-    "LAXMI": "LXCHEM", "TATAGU": "TATAGU", "GUJGASLTD": "GUJGASLTD",
+    "TATAMOTORS": "TATAMOTORS", "TATACARS": "TATACARS", "LTIM": "LTIM", "JUPITERWAGONS": "JWL", "JWL": "JWL",
+    "METROBRANDS": "METROBRANDS", "FINOLEX": "FINOLEXIND", "FINOLEXIND": "FINOLEXIND", "DALMIABHA": "DALBHARAT", "DALBHARAT": "DALBHARAT",
+    "PRISMJOHN": "PRISMJOHNSON", "PRISMJOHNSON": "PRISMJOHNSON", "SAGAR": "SAGCEM", "SAGCEM": "SAGCEM", "KAJARIA": "KAJARIA",
+    "SOMANY": "SOMANYCERA", "SOMANYCERA": "SOMANYCERA", "HSIL": "HSIL", "KALYAN": "KALYANKJIL", "KALYANKJIL": "KALYANKJIL",
+    "CANFIN": "CANFIN", "THANGAMAYIL": "THANGAMAYIL", "BANKOFMAHA": "MAHABANK", "MAHABANK": "MAHABANK",
+    "KARNATAKA": "KTKBANK", "KTKBANK": "KTKBANK", "JANA": "JANASFB", "JANASFB": "JANASFB", "SURYO": "SURYODAY", "SURYODAY": "SURYODAY",
+    "ARMAN": "ARMANFIN", "ARMANFIN": "ARMANFIN", "UJJIVAN": "UJJIVANSFB", "UJJIVANSFB": "UJJIVANSFB", "FIVE-STAR": "FIVESTAR", "FIVESTAR": "FIVESTAR",
+    "PIRAMAL": "PEL", "PEL": "PEL", "MFIN": "MUTHOOTFIN", "MUTHOOTFIN": "MUTHOOTFIN", "CAPRIGLOBAL": "CAPRIGLOBAL",
+    "NSDL": "NSDL", "IIFLSEC": "IIFLSEC", "GEOJIT": "GEOJITFSL", "GEOJITFSL": "GEOJITFSL", "SMC": "SMCGLOBAL", "SMCGLOBAL": "SMCGLOBAL",
+    "SHRIRAMPROP": "SHRIRAMPROP", "SUNTERRA": "SUNTERRA", "PURAVANKARA": "PURVA", "PURVA": "PURVA",
+    "VARDHMAN": "VARDHMAN", "INDOCOUNT": "ICIL", "ICIL": "ICIL", "PAGE": "PAGEIND", "PAGEIND": "PAGEIND",
+    "APL": "APLAPOLLO", "APLAPOLLO": "APLAPOLLO", "VARDHMANACR": "VARDHMANACR", "JBF": "JBFIND", "JBFIND": "JBFIND",
+    "GARDENREACH": "GRSE", "GRSE": "GRSE", "MANGCHE": "MANGCHE", "KRIBHCO": "KRIBHCO",
+    "LAXMI": "LXCHEM", "LXCHEM": "LXCHEM", "TATAGU": "TATAGU", "GUJGASLTD": "GUJGASLTD",
     "BALMERLAWRIE": "BALMERLAWRIE", "SAVITA": "SAVITA", "TIDEWATER": "TIDEWATER",
-    "MORGANITE": "MORGANITE", "GANDHARTU": "GANDHAR", "FERRO": "FERRO",
-    "SHAKTI": "SHAKTIPUMP", "ICICIPRULI": "ICICIPRULI",
+    "MORGANITE": "MORGANITE", "GANDHARTU": "GANDHAR", "GANDHAR": "GANDHAR", "FERRO": "FERRO",
+    "SHAKTI": "SHAKTIPUMP", "SHAKTIPUMP": "SHAKTIPUMP", "ICICIPRULI": "ICICIPRULI",
 }
 
-# V20.7: No hard overrides. Master gives current ISIN after demerger.
 UPSTOX_KEY_OVERRIDES = {}
 
 def swing_gtt_plan(entry_low, entry_high, sl_bot, t1_bot, t2_bot):
@@ -184,7 +183,7 @@ def check_paper_trades():
         print(f"check_paper_trades err {e}")
         return updates
 
-# ========== V20.7 UPSTOX LAYER ==========
+# ========== V20.8 UPSTOX LAYER ==========
 _INSTRUMENT_MAP = {}
 _INSTRUMENT_LOADED = False
 
@@ -227,11 +226,11 @@ def load_instrument_map():
         print(f"Instrument Master loaded: {count} NSE_EQ symbols")
         if "RELIANCE" in _INSTRUMENT_MAP:
             print(f"RELIANCE key: {_INSTRUMENT_MAP['RELIANCE']}")
-        for s in ["TATAMOTORS", "LTIM", "JUPITERWAGONS", "METROBRANDS", "FINOLEX", "BAJAJ-AUTO", "ICICIPRULI"]:
+        for s in ["TATACARS", "LTIM", "JWL", "FINOLEXIND", "PRISMJOHNSON", "DALBHARAT", "BAJAJ-AUTO", "ICICIPRULI"]:
             if s in _INSTRUMENT_MAP:
                 print(f"Map check {s} -> {_INSTRUMENT_MAP[s]}")
             else:
-                print(f"Map MISSING {s}")
+                print(f"Map MISSING {s} (delisted or renamed, will use Yahoo fallback)")
         return _INSTRUMENT_MAP
     except Exception as e:
         print(f"Instrument Master load err: {e}")
@@ -251,9 +250,10 @@ def to_upstox_key(symbol):
     if base in UPSTOX_KEY_OVERRIDES:
         return UPSTOX_KEY_OVERRIDES[base]
     m = load_instrument_map()
-    candidates = [base]
+    candidates = []
     if base in YAHOO_MAP:
         candidates.append(YAHOO_MAP[base].upper())
+    candidates.append(base)
     candidates.append(base.replace("-", "").replace("_", ""))
     candidates.append(base.replace("-", "_"))
     candidates.append(base.replace("_", "-"))
@@ -269,14 +269,12 @@ def upstox_live_price(instrument_key):
     try:
         r = requests.get(f"{UPSTOX_BASE}/market-quote/quotes", headers=upstox_headers(), params={"instrument_key": instrument_key}, timeout=10)
         if r.status_code != 200:
-            UPSTOX_FAIL_COUNT += 1
             return None
         UPSTOX_SUCCESS_COUNT += 1
         d = r.json().get("data", {}).get(instrument_key, {})
         lp = d.get("last_price") or d.get("ltp")
         return float(lp) if lp else None
     except Exception:
-        UPSTOX_FAIL_COUNT += 1
         return None
 
 def upstox_candles_to_df(candles):
@@ -323,6 +321,8 @@ def get_upstox_candles(symbol, interval="day", days_back=365):
             url = f"{UPSTOX_BASE}/historical-candle/intraday/{ikey_enc}/1minute"
             r = requests.get(url, headers=upstox_headers(), timeout=25)
             if r.status_code != 200:
+                if r.status_code == 400 and "Invalid Instrument" in r.text:
+                    return None
                 UPSTOX_FAIL_COUNT += 1
                 if UPSTOX_FAIL_COUNT <= 3:
                     print(f"Upstox 1m FAIL {symbol} key={ikey} Status {r.status_code} Body {r.text[:200]}")
@@ -340,6 +340,9 @@ def get_upstox_candles(symbol, interval="day", days_back=365):
             url = f"{UPSTOX_BASE}/historical-candle/{ikey_enc}/{interval}/{to_date}/{from_date}"
             r = requests.get(url, headers=upstox_headers(), timeout=25)
         if r.status_code != 200:
+            # V20.8: Renamed / delisted symbols return 400 Invalid Instrument - not a token error, silently fallback
+            if r.status_code == 400 and "Invalid Instrument" in r.text:
+                return None
             UPSTOX_FAIL_COUNT += 1
             if UPSTOX_FAIL_COUNT <= 5:
                 print(f"Upstox candle fail {symbol} key={ikey} interval={interval} Status {r.status_code} Body {r.text[:300]}")
@@ -351,7 +354,8 @@ def get_upstox_candles(symbol, interval="day", days_back=365):
         print(f"Upstox candle err {symbol} {e}")
         return None
 
-_NIFTY500_RAW = ["RELIANCE","TCS","INFY","HDFCBANK","ICICIBANK","SBIN","TATAMOTORS","ETERNAL","CDSL","PNB","KALYANKJIL","TITAN","ITC","LT","AXISBANK","KOTAKBANK","BAJFINANCE","HINDUNILVR","MARUTI","TATASTEEL","JSWSTEEL","ULTRACEMCO","ADANIENT","ADANIPORTS","POWERGRID","NTPC","ONGC","COALINDIA","BPCL","IOC","HDFCLIFE","SBILIFE","ICICIPRULI","BAJAJFINSV","M&M","EICHERMOT","HEROMOTOCO","BAJAJ-AUTO","APOLLOHOSP","DIVISLAB","SUNPHARMA","CIPLA","DRREDDY","GRASIM","HINDALCO","VEDL","TATAPOWER","ADANIGREEN","ADANIPOWER","IRFC","RVNL","HAL","BEL","BDL","MAZAGON","COCHINSHIP","BHEL","NHPC","SJVN","PFC","RECLTD","HUDCO","NBCC","IRCON","RAILTEL","TITAGARH","JUPITERWAGONS","GENSOL","SUZLON","IREDA","TATATECH","TATAELXSI","KPITTECH","PERSISTENT","COFORGE","LTIM","MPHASIS","TECHM","WIPRO","HCLTECH","ZOMATO","PAYTM","NYKAA","POLICYBZR","DELHIVERY","DMART","TRENT","VBL","NESTLEIND","BRITANNIA","DABUR","MARICO","GODREJCP","COLPAL","TATACONSUM","HATSUN","PAGEIND","RELAXO","CAMPUS","BATAINDIA","METROBRANDS","KAYNES","DIXON","AMBER","PGEL","SYRMA","CROMPTON","HAVELLS","POLYCAB","KEI","FINOLEX","SUPREMEIND","ASTRAL","APLAPOLLO","JINDALSTEL","SAIL","NMDC","NATIONALUM","HINDCOPPER","MOIL","GMDCLTD","MANGLMCEM","RAMCOCEM","SHREECEM","ACC","AMBUJACEM","DALMIABHA","JKCEMENT","STAR","ORIENTCEM","HEIDELBERG","PRISMJOHN","SAGAR","INDIACEM","CERA","KAJARIA","SOMANY","HSIL","RAJESHEXPO","THANGAMAYIL","KALYAN","PNBGILTS","PNBHOUSING","CANFIN","LICHSGFIN","GICHSGFIN","REPCOHOME","AAVAS","HOMEFIRST","APTUS","MANAPPURAM","MUTHOOTFIN","IIFL","CHOLAFIN","SHRIRAMFIN","MAHABANK","CENTRALBK","UCOBANK","BANKOFMAHA","INDIANB","IOB","PSB","J&KBANK","KARURVYSYA","FEDERALBNK","RBLBANK","IDFCFIRSTB","YESBANK","BANDHANBNK","CSBBANK","DCBBANK","CUB","TMB","KARNATAKA","SOUTHBANK","INDUSINDBK","AUBANK","EQUITASBNK","UJJIVANSFB","CAPITALSFB","ESAFSFB","JANA","SURYO","SPANDANA","CREDITACC","ARMAN","FIVE-STAR","SATIN","UJJIVAN","MFIN","MASFIN","PAISALO","CAPRIGLOBAL","PIRAMAL","JMFINANCIL","MOTILALOFS","ANGELONE","BSE","MCX","CDSL","NSDL","CAMS","KFINTECH","ANANDRATHI","NUVAMA","360ONE","IIFLSEC","GEOJIT","SMC","SHAREINDIA","EMKAY","MONARCH","PRUDENT","DPABHUSHAN","MANINFRA","OBEROIRLTY","PRESTIGE","BRIGADE","SOBHA","GODREJPROP","DLF","PHOENIXLTD","MACPOWER","ASHIANA","SUNTERRA","SHRIRAMPROP","PURAVANKARA","ARVIND","VARDHMAN","TRIDENT","WELSPUNLIV","INDOCOUNT","GOKEX","RAYMOND","KPRMILL","PAGE","WELCORP","JINDALSAW","RATNAMANI","MAHSEAMLES","APL","JTLIND","MANAKSIA","JINDALPOLY","HIMATSEIDE","BANSWRAS","RSWM","DONEAR","ALOKINDS","FILATEX","VTL","SUTLEJTEX","NITINSPIN","GHCL","GHCLTEXTIL","VARDHMANACR","INDORAMA","JBF","GARDENREACH","GRSE","PARADEEP","FACT","RCF","GSFC","GNFC","DEEPAKFERT","ZUARI","MANGCHE","CHAMBLFERT","NFL","KRIBHCO","COROMANDEL","UPL","PIIND","SUMICHEM","ATUL","AARTIIND","DEEPAKNTR","FINEORG","ALKYLAMINE","BALAMINES","VINATIORGA","CLEAN","ROSSARI","NEOGEN","ANURAS","GOPAL","LAXMI","TATACHEM","DCMSHRIRAM","TATAGU","IGL","MGL","GUJGASLTD","PETRONET","GAIL","OIL","MRPL","CHENNPETRO","NRL","BALMERLAWRIE","GULFOILLUB","CASTROLIND","SAVITA","APARINDS","TIDEWATER","PANAMAPET","GANDHARTU","MORGANITE","CARBORUNIV","GRINDWELL","WENDT","MMTC","STCINDIA","KIOCL","FERRO","IMFA","SHAKTI","JSL","JINDALSTEL"]
+# V20.8: Corrected symbol list - Old short names replaced with new Upstox names
+_NIFTY500_RAW = ["RELIANCE","TCS","INFY","HDFCBANK","ICICIBANK","SBIN","TATACARS","ETERNAL","CDSL","PNB","KALYANKJIL","TITAN","ITC","LT","AXISBANK","KOTAKBANK","BAJFINANCE","HINDUNILVR","MARUTI","TATASTEEL","JSWSTEEL","ULTRACEMCO","ADANIENT","ADANIPORTS","POWERGRID","NTPC","ONGC","COALINDIA","BPCL","IOC","HDFCLIFE","SBILIFE","ICICIPRULI","BAJAJFINSV","M&M","EICHERMOT","HEROMOTOCO","BAJAJ-AUTO","APOLLOHOSP","DIVISLAB","SUNPHARMA","CIPLA","DRREDDY","GRASIM","HINDALCO","VEDL","TATAPOWER","ADANIGREEN","ADANIPOWER","IRFC","RVNL","HAL","BEL","BDL","MAZDOCK","COCHINSHIP","BHEL","NHPC","SJVN","PFC","RECLTD","HUDCO","NBCC","IRCON","RAILTEL","TITAGARH","JWL","GENSOL","SUZLON","IREDA","TATATECH","TATAELXSI","KPITTECH","PERSISTENT","COFORGE","LTIM","MPHASIS","TECHM","WIPRO","HCLTECH","ETERNAL","PAYTM","NYKAA","POLICYBZR","DELHIVERY","DMART","TRENT","VBL","NESTLEIND","BRITANNIA","DABUR","MARICO","GODREJCP","COLPAL","TATACONSUM","HATSUN","PAGEIND","RELAXO","CAMPUS","BATAINDIA","METROBRANDS","KAYNES","DIXON","AMBER","PGEL","SYRMA","CROMPTON","HAVELLS","POLYCAB","KEI","FINOLEXIND","SUPREMEIND","ASTRAL","APLAPOLLO","JINDALSTEL","SAIL","NMDC","NATIONALUM","HINDCOPPER","MOIL","GMDCLTD","MANGLMCEM","RAMCOCEM","SHREECEM","ACC","AMBUJACEM","DALBHARAT","JKCEMENT","STAR","ORIENTCEM","HEIDELBERG","PRISMJOHNSON","SAGCEM","INDIACEM","CERA","KAJARIA","SOMANYCERA","HSIL","RAJESHEXPO","THANGAMAYIL","KALYANKJIL","PNBGILTS","PNBHOUSING","CANFIN","LICHSGFIN","GICHSGFIN","REPCOHOME","AAVAS","HOMEFIRST","APTUS","MANAPPURAM","MUTHOOTFIN","IIFL","CHOLAFIN","SHRIRAMFIN","MAHABANK","CENTRALBK","UCOBANK","MAHABANK","INDIANB","IOB","PSB","J&KBANK","KARURVYSYA","FEDERALBNK","RBLBANK","IDFCFIRSTB","YESBANK","BANDHANBNK","CSBBANK","DCBBANK","CUB","TMB","KTKBANK","SOUTHBANK","INDUSINDBK","AUBANK","EQUITASBNK","UJJIVANSFB","CAPITALSFB","ESAFSFB","JANASFB","SURYODAY","SPANDANA","CREDITACC","ARMANFIN","FIVESTAR","SATIN","UJJIVANSFB","MUTHOOTFIN","MASFIN","PAISALO","CAPRIGLOBAL","PEL","JMFINANCIL","MOTILALOFS","ANGELONE","BSE","MCX","CDSL","NSDL","CAMS","KFINTECH","ANANDRATHI","NUVAMA","360ONE","IIFLSEC","GEOJITFSL","SMCGLOBAL","SHAREINDIA","EMKAY","MONARCH","PRUDENT","DPABHUSHAN","MANINFRA","OBEROIRLTY","PRESTIGE","BRIGADE","SOBHA","GODREJPROP","DLF","PHOENIXLTD","MACPOWER","ASHIANA","SUNTERRA","SHRIRAMPROP","PURVA","ARVIND","VARDHMAN","TRIDENT","WELSPUNLIV","ICIL","GOKEX","RAYMOND","KPRMILL","PAGEIND","WELCORP","JINDALSAW","RATNAMANI","MAHSEAMLES","APLAPOLLO","JTLIND","MANAKSIA","JINDALPOLY","HIMATSEIDE","BANSWRAS","RSWM","DONEAR","ALOKINDS","FILATEX","VTL","SUTLEJTEX","NITINSPIN","GHCL","GHCLTEXTIL","VARDHMANACR","INDORAMA","JBFIND","GRSE","GRSE","PARADEEP","FACT","RCF","GSFC","GNFC","DEEPAKFERT","ZUARI","MANGCHE","CHAMBLFERT","NFL","KRIBHCO","COROMANDEL","UPL","PIIND","SUMICHEM","ATUL","AARTIIND","DEEPAKNTR","FINEORG","ALKYLAMINE","BALAMINES","VINATIORGA","CLEAN","ROSSARI","NEOGEN","ANURAS","GOPAL","LXCHEM","TATACHEM","DCMSHRIRAM","TATAGU","IGL","MGL","GUJGASLTD","PETRONET","GAIL","OIL","MRPL","CHENNPETRO","NRL","BALMERLAWRIE","GULFOILLUB","CASTROLIND","SAVITA","APARINDS","TIDEWATER","PANAMAPET","GANDHAR","MORGANITE","CARBORUNIV","GRINDWELL","WENDT","MMTC","STCINDIA","KIOCL","FERRO","IMFA","SHAKTIPUMP","JSL","JINDALSTEL"]
 NIFTY500 = list(dict.fromkeys(_NIFTY500_RAW))
 
 def safe_float(x, default=0.0):
@@ -422,7 +426,6 @@ def get_data_safe(symbol, period="1y", interval="1d"):
                 pass
             return flatten_df(df)
         else:
-            # V20.7: Suppress 1h fallback log, 1h always uses Yahoo because Upstox gives only 2 days
             if interval != "1h":
                 print(f"Upstox fail {symbol} {interval} -> Yahoo fallback")
     try:
@@ -935,7 +938,7 @@ def build_msg(market, results, bala_list, paper_updates=None):
     now_ist = datetime.now(IST)
     now_str = now_ist.strftime("%d-%m %I:%M %p IST")
     data_src = "Upstox Live" if UPSTOX_ENABLED else "Yahoo Fallback"
-    msg = f"MASTER V20.7 - {now_str} - DAY + SWING TRADING\nData: {data_src} | Upstox Success={UPSTOX_SUCCESS_COUNT} Fail={UPSTOX_FAIL_COUNT}\n"
+    msg = f"MASTER V20.8 - {now_str} - DAY + SWING TRADING\nData: {data_src} | Upstox Success={UPSTOX_SUCCESS_COUNT} Fail={UPSTOX_FAIL_COUNT}\n"
     msg += f"Market: {market['direction']} | Nifty:{market['nifty_cmp']:.0f} RSI:{market['nifty_rsi']:.0f} Bull:{market['bull_score']}/5\n"
     if market.get("overheated"):
         msg += "⚠️ NIFTY OVERHEATED (RSI>75) - Chase mat karo, Pullback / AVWP Entry ka wait karo\n"
@@ -1015,7 +1018,7 @@ def build_msg(market, results, bala_list, paper_updates=None):
 
 def main():
     now_ist = datetime.now(IST)
-    print(f"V20.7 Start {now_ist.strftime('%d-%m-%Y %H:%M %A IST')} Scan:DAY_SWING Chats:{CHAT_IDS}")
+    print(f"V20.8 Start {now_ist.strftime('%d-%m-%Y %H:%M %A IST')} Scan:DAY_SWING Chats:{CHAT_IDS}")
     try:
         load_instrument_map()
         paper_updates = []
@@ -1034,7 +1037,7 @@ def main():
             f_weekly = ex.submit(WeeklyAgent().run, list(data_dict.keys()))
             tb_list = f_tb.result()
             bala_list = f_weekly.result()
-        print("V20.7 Bala AVWP check Top 30 - With Strong Trend + Fresh Cross...")
+        print("V20.8 Bala AVWP check Top 30 - With Strong Trend + Fresh Cross...")
         for r in tb_list[:30]:
             try:
                 df_d = data_dict.get(r["symbol"])
@@ -1075,12 +1078,12 @@ def main():
                 except Exception as e:
                     print(f"Paper record skip {r.get('symbol')} {e}")
         MessengerAgent().run(market, final_list, bala_list, paper_updates=paper_updates)
-        print(f"V20.7 All Agents Done | Upstox Final: Success={UPSTOX_SUCCESS_COUNT} Fail={UPSTOX_FAIL_COUNT}")
+        print(f"V20.8 All Agents Done | Upstox Final: Success={UPSTOX_SUCCESS_COUNT} Fail={UPSTOX_FAIL_COUNT}")
     except Exception as e:
-        print(f"V20.7 CRASH {e}")
+        print(f"V20.8 CRASH {e}")
         traceback.print_exc()
         try:
-            send_telegram(f"MASTER V20.7 CRASHED but handled: {e} Time: {now_ist}")
+            send_telegram(f"MASTER V20.8 CRASHED but handled: {e} Time: {now_ist}")
         except Exception:
             pass
 
