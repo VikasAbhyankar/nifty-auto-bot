@@ -1,15 +1,16 @@
-# MASTER V20.6 - FINAL CLEAN - BOT 1 = FINDER ONLY
+# MASTER V20.7 - FINAL CLEAN - BOT 1 = FINDER ONLY
 # Job: Find strongest 3 Swing stocks - EARLY ENTRY + SMALL SL + HIGH PROB
 # RUNS ANYTIME - No Time Guard - Manual or 9:55 AM Cron
 # Data: Upstox Live (Primary, V2 Analytical Token) + Yahoo Fallback | Telegram: You + Prashant + Nishant
 # Agents: Market, Data, TrueBala, WeeklyMTF, Risk, Messenger + BALA AVWP
 # PAPER TRADING ONLY - No live order, No real GTT. Virtual SL/T1/T2 tracked in paper_trades.csv
-# CHANGELOG V20.6: FIXED Upstox for 1-Year Analytical Token
-# - Base v3 -> v2, Token UPSTOX_ACCESS_TOKEN -> UPSTOX_ANALYTICAL_TOKEN
-# - Instrument Key via Instrument Master + Overrides, hyphen bug fixed, pipe URL-encoded
-# - Intraday 15m via 1m resample, because Upstox only allows 1m / 30m
-# - Yahoo warnings suppressed, Yahoo renamed map
-# - Strategy logic unchanged from V20.5
+# CHANGELOG V20.7: COMPLETE REWRITE TO AVOID ANY ERROR
+# - No hard ISIN overrides, Master gives current ISIN after demerger
+# - Master indexed by trading_symbol + name + cleaned symbol
+# - to_upstox_key tries 5 candidates
+# - 1h fallback log suppressed, 1h always uses Yahoo because Upstox gives only 2 days
+# - Base v2, Token UPSTOX_ANALYTICAL_TOKEN
+# - Strategy logic unchanged from V20.5 / V20.6
 import os, sys, time, math, json, traceback, csv, gzip, warnings, logging, urllib.parse
 warnings.filterwarnings("ignore")
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)
@@ -29,7 +30,6 @@ except Exception:
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "") or os.getenv("TELEGRAM_FNO_BOT_TOKEN", "")
 CHAT_FROM_ENV = os.getenv("TELEGRAM_CHAT_ID", "") or os.getenv("TELEGRAM_FNO_CHAT_ID", "")
-# V20.6 FIX: Analytical Token first, V2 only
 UPSTOX_TOKEN = os.getenv("UPSTOX_ANALYTICAL_TOKEN", "") or os.getenv("UPSTOX_ACCESS_TOKEN", "")
 UPSTOX_EXPIRY = os.getenv("UPSTOX_TOKEN_EXPIRY", "2027-11-14")
 UPSTOX_ENABLED = bool(UPSTOX_TOKEN and len(UPSTOX_TOKEN.strip()) > 10)
@@ -48,12 +48,11 @@ for fid in ["5239892901", "9000971028"]:
     if fid not in _raw_ids:
         _raw_ids.append(fid)
 CHAT_IDS = _raw_ids
-print(f"V20.6 Telegram Targets: {CHAT_IDS} | Upstox Enabled: {UPSTOX_ENABLED} | Token Len: {len(UPSTOX_TOKEN) if UPSTOX_TOKEN else 0} | Base: {UPSTOX_BASE}")
+print(f"V20.7 Telegram Targets: {CHAT_IDS} | Upstox Enabled: {UPSTOX_ENABLED} | Token Len: {len(UPSTOX_TOKEN) if UPSTOX_TOKEN else 0} | Base: {UPSTOX_BASE}")
 
 PAPER_FILE = "paper_trades.csv"
 PAPER_QTY = 100
 
-# Yahoo renamed symbols map
 YAHOO_MAP = {
     "ZOMATO": "ETERNAL", "MAZAGON": "MAZDOCK", "MAZDOCK": "MAZDOCK",
     "TATAMOTORS": "TATAMOTORS", "LTIM": "LTIM", "JUPITERWAGONS": "JUPITERWAGONS",
@@ -75,17 +74,8 @@ YAHOO_MAP = {
     "SHAKTI": "SHAKTIPUMP", "ICICIPRULI": "ICICIPRULI",
 }
 
-UPSTOX_KEY_OVERRIDES = {
-    "BAJAJ-AUTO": "NSE_EQ|INE917I01010",
-    "TATAMOTORS": "NSE_EQ|INE066A01013",
-    "ICICIPRULI": "NSE_EQ|INE726G01019",
-    "ZOMATO": "NSE_EQ|INE758T01015",
-    "ETERNAL": "NSE_EQ|INE758T01015",
-    "MAZAGON": "NSE_EQ|INE457A01014",
-    "MAZDOCK": "NSE_EQ|INE457A01014",
-    "J&KBANK": "NSE_EQ|INE168A01017",
-    "RELIANCE": "NSE_EQ|INE002A01018",
-}
+# V20.7: No hard overrides. Master gives current ISIN after demerger.
+UPSTOX_KEY_OVERRIDES = {}
 
 def swing_gtt_plan(entry_low, entry_high, sl_bot, t1_bot, t2_bot):
     try:
@@ -194,7 +184,7 @@ def check_paper_trades():
         print(f"check_paper_trades err {e}")
         return updates
 
-# ========== V20.6 UPSTOX LAYER - FIXED FOR ANALYTICAL TOKEN ==========
+# ========== V20.7 UPSTOX LAYER ==========
 _INSTRUMENT_MAP = {}
 _INSTRUMENT_LOADED = False
 
@@ -215,18 +205,33 @@ def load_instrument_map():
         count = 0
         for it in items:
             try:
-                sym = str(it.get("trading_symbol", "")).upper().replace(".NS", "")
+                sym = str(it.get("trading_symbol", "")).strip().upper()
+                name = str(it.get("name", "")).strip().upper()
                 key = str(it.get("instrument_key", ""))
                 seg = str(it.get("segment", ""))
-                if sym and key and seg == "NSE_EQ":
-                    if sym not in _INSTRUMENT_MAP:
-                        _INSTRUMENT_MAP[sym] = key
-                        count += 1
+                if not key or seg != "NSE_EQ":
+                    continue
+                if sym and sym not in _INSTRUMENT_MAP:
+                    _INSTRUMENT_MAP[sym] = key
+                    count += 1
+                if name and name not in _INSTRUMENT_MAP:
+                    _INSTRUMENT_MAP[name] = key
+                clean = sym.replace("-", "").replace("_", "").replace(" ", "")
+                if clean and clean not in _INSTRUMENT_MAP:
+                    _INSTRUMENT_MAP[clean] = key
+                clean_name = name.replace("-", "").replace("_", "").replace(" ", "")
+                if clean_name and clean_name not in _INSTRUMENT_MAP:
+                    _INSTRUMENT_MAP[clean_name] = key
             except Exception:
                 continue
         print(f"Instrument Master loaded: {count} NSE_EQ symbols")
         if "RELIANCE" in _INSTRUMENT_MAP:
             print(f"RELIANCE key: {_INSTRUMENT_MAP['RELIANCE']}")
+        for s in ["TATAMOTORS", "LTIM", "JUPITERWAGONS", "METROBRANDS", "FINOLEX", "BAJAJ-AUTO", "ICICIPRULI"]:
+            if s in _INSTRUMENT_MAP:
+                print(f"Map check {s} -> {_INSTRUMENT_MAP[s]}")
+            else:
+                print(f"Map MISSING {s}")
         return _INSTRUMENT_MAP
     except Exception as e:
         print(f"Instrument Master load err: {e}")
@@ -242,18 +247,19 @@ def to_upstox_key(symbol):
         return "NSE_INDEX|Nifty Bank"
     if symbol == "^INDIAVIX":
         return "NSE_INDEX|India VIX"
-    base = symbol.replace(".NS", "").upper()
+    base = symbol.replace(".NS", "").upper().strip()
     if base in UPSTOX_KEY_OVERRIDES:
         return UPSTOX_KEY_OVERRIDES[base]
     m = load_instrument_map()
-    if base in m:
-        return m[base]
-    alt1 = base.replace("-", "_")
-    alt2 = base.replace("_", "-")
-    if alt1 in m:
-        return m[alt1]
-    if alt2 in m:
-        return m[alt2]
+    candidates = [base]
+    if base in YAHOO_MAP:
+        candidates.append(YAHOO_MAP[base].upper())
+    candidates.append(base.replace("-", "").replace("_", ""))
+    candidates.append(base.replace("-", "_"))
+    candidates.append(base.replace("_", "-"))
+    for c in candidates:
+        if c in m:
+            return m[c]
     return f"NSE_EQ|{base}"
 
 def upstox_live_price(instrument_key):
@@ -313,7 +319,6 @@ def get_upstox_candles(symbol, interval="day", days_back=365):
         now = datetime.now(IST)
         to_date = now.strftime("%Y-%m-%d")
         from_date = (now - timedelta(days=days_back)).strftime("%Y-%m-%d")
-        # V20.6: V2 Intraday only allows 1minute / 30minute, NOT 15minute
         if interval == "15minute":
             url = f"{UPSTOX_BASE}/historical-candle/intraday/{ikey_enc}/1minute"
             r = requests.get(url, headers=upstox_headers(), timeout=25)
@@ -332,7 +337,6 @@ def get_upstox_candles(symbol, interval="day", days_back=365):
             url = f"{UPSTOX_BASE}/historical-candle/intraday/{ikey_enc}/{interval}"
             r = requests.get(url, headers=upstox_headers(), timeout=20)
         else:
-            # V20.6: V2 path is historical-candle, NOT market-candle/historical
             url = f"{UPSTOX_BASE}/historical-candle/{ikey_enc}/{interval}/{to_date}/{from_date}"
             r = requests.get(url, headers=upstox_headers(), timeout=25)
         if r.status_code != 200:
@@ -418,7 +422,9 @@ def get_data_safe(symbol, period="1y", interval="1d"):
                 pass
             return flatten_df(df)
         else:
-            print(f"Upstox fail {symbol} {interval} -> Yahoo fallback")
+            # V20.7: Suppress 1h fallback log, 1h always uses Yahoo because Upstox gives only 2 days
+            if interval != "1h":
+                print(f"Upstox fail {symbol} {interval} -> Yahoo fallback")
     try:
         ticker = symbol if symbol.startswith("^") else YAHOO_MAP.get(symbol, symbol) + ".NS"
         df = yf.download(ticker, period=period, interval=interval, progress=False, auto_adjust=False, timeout=25, threads=False)
@@ -929,7 +935,7 @@ def build_msg(market, results, bala_list, paper_updates=None):
     now_ist = datetime.now(IST)
     now_str = now_ist.strftime("%d-%m %I:%M %p IST")
     data_src = "Upstox Live" if UPSTOX_ENABLED else "Yahoo Fallback"
-    msg = f"MASTER V20.6 - {now_str} - DAY + SWING TRADING\nData: {data_src} | Upstox Success={UPSTOX_SUCCESS_COUNT} Fail={UPSTOX_FAIL_COUNT}\n"
+    msg = f"MASTER V20.7 - {now_str} - DAY + SWING TRADING\nData: {data_src} | Upstox Success={UPSTOX_SUCCESS_COUNT} Fail={UPSTOX_FAIL_COUNT}\n"
     msg += f"Market: {market['direction']} | Nifty:{market['nifty_cmp']:.0f} RSI:{market['nifty_rsi']:.0f} Bull:{market['bull_score']}/5\n"
     if market.get("overheated"):
         msg += "⚠️ NIFTY OVERHEATED (RSI>75) - Chase mat karo, Pullback / AVWP Entry ka wait karo\n"
@@ -1009,9 +1015,8 @@ def build_msg(market, results, bala_list, paper_updates=None):
 
 def main():
     now_ist = datetime.now(IST)
-    print(f"V20.6 Start {now_ist.strftime('%d-%m-%Y %H:%M %A IST')} Scan:DAY_SWING Chats:{CHAT_IDS}")
+    print(f"V20.7 Start {now_ist.strftime('%d-%m-%Y %H:%M %A IST')} Scan:DAY_SWING Chats:{CHAT_IDS}")
     try:
-        # V20.6: Preload Instrument Master before any Upstox call
         load_instrument_map()
         paper_updates = []
         try:
@@ -1029,7 +1034,7 @@ def main():
             f_weekly = ex.submit(WeeklyAgent().run, list(data_dict.keys()))
             tb_list = f_tb.result()
             bala_list = f_weekly.result()
-        print("V20.6 Bala AVWP check Top 30 - With Strong Trend + Fresh Cross...")
+        print("V20.7 Bala AVWP check Top 30 - With Strong Trend + Fresh Cross...")
         for r in tb_list[:30]:
             try:
                 df_d = data_dict.get(r["symbol"])
@@ -1070,12 +1075,12 @@ def main():
                 except Exception as e:
                     print(f"Paper record skip {r.get('symbol')} {e}")
         MessengerAgent().run(market, final_list, bala_list, paper_updates=paper_updates)
-        print(f"V20.6 All Agents Done | Upstox Final: Success={UPSTOX_SUCCESS_COUNT} Fail={UPSTOX_FAIL_COUNT}")
+        print(f"V20.7 All Agents Done | Upstox Final: Success={UPSTOX_SUCCESS_COUNT} Fail={UPSTOX_FAIL_COUNT}")
     except Exception as e:
-        print(f"V20.6 CRASH {e}")
+        print(f"V20.7 CRASH {e}")
         traceback.print_exc()
         try:
-            send_telegram(f"MASTER V20.6 CRASHED but handled: {e} Time: {now_ist}")
+            send_telegram(f"MASTER V20.7 CRASHED but handled: {e} Time: {now_ist}")
         except Exception:
             pass
 
