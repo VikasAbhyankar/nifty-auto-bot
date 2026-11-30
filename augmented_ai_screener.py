@@ -1,17 +1,16 @@
-# MASTER V20.8 - FINAL CLEAN - BOT 1 = FINDER ONLY
+# MASTER V20.9 - FINAL CLEAN - BOT 1 = FINDER ONLY
 # Job: Find strongest 3 Swing stocks - EARLY ENTRY + SMALL SL + HIGH PROB
 # RUNS ANYTIME - No Time Guard - Manual or 9:55 AM Cron
 # Data: Upstox Live (Primary, V2 Analytical Token) + Yahoo Fallback | Telegram: You + Prashant + Nishant
 # Agents: Market, Data, TrueBala, WeeklyMTF, Risk, Messenger + BALA AVWP
 # PAPER TRADING ONLY - No live order, No real GTT. Virtual SL/T1/T2 tracked in paper_trades.csv
-# CHANGELOG V20.8: COMPLETE REWRITE
-# - Symbol list corrected to new Upstox names (FINOLEXIND, PRISMJOHNSON, JWL, DALBHARAT, etc.)
-# - No hard ISIN overrides, Master gives current ISIN
-# - to_upstox_key tries Yahoo map name first
-# - Renamed / delisted symbols do not count as Fail, silently fallback to Yahoo
+# CHANGELOG V20.9: COMPLETE REWRITE
+# - FIX 1hour: Upstox only allows 1minute / 30minute, so 1h is now fetched as 30m and resampled to 1h
+# - FIX Missing symbols: If Upstox Master misses TATACARS / LTIM / FINOLEXIND / PRISMJOHNSON / ICICIPRULI, fallback to NSE EQUITY_L.csv ISIN
+# - Symbol list corrected, No hard ISIN overrides, Renamed symbols do not count as Fail
 # - Base v2, Token UPSTOX_ANALYTICAL_TOKEN
-# - Strategy logic unchanged from V20.5 / V20.6 / V20.7
-import os, sys, time, math, json, traceback, csv, gzip, warnings, logging, urllib.parse
+# - Strategy logic unchanged from V20.5 / V20.6 / V20.7 / V20.8
+import os, sys, time, math, json, traceback, csv, gzip, warnings, logging, urllib.parse, io
 warnings.filterwarnings("ignore")
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 logging.getLogger("urllib3").setLevel(logging.CRITICAL)
@@ -48,7 +47,7 @@ for fid in ["5239892901", "9000971028"]:
     if fid not in _raw_ids:
         _raw_ids.append(fid)
 CHAT_IDS = _raw_ids
-print(f"V20.8 Telegram Targets: {CHAT_IDS} | Upstox Enabled: {UPSTOX_ENABLED} | Token Len: {len(UPSTOX_TOKEN) if UPSTOX_TOKEN else 0} | Base: {UPSTOX_BASE}")
+print(f"V20.9 Telegram Targets: {CHAT_IDS} | Upstox Enabled: {UPSTOX_ENABLED} | Token Len: {len(UPSTOX_TOKEN) if UPSTOX_TOKEN else 0} | Base: {UPSTOX_BASE}")
 
 PAPER_FILE = "paper_trades.csv"
 PAPER_QTY = 100
@@ -183,9 +182,11 @@ def check_paper_trades():
         print(f"check_paper_trades err {e}")
         return updates
 
-# ========== V20.8 UPSTOX LAYER ==========
+# ========== V20.9 UPSTOX LAYER ==========
 _INSTRUMENT_MAP = {}
 _INSTRUMENT_LOADED = False
+_NSE_ISIN_MAP = {}
+_NSE_ISIN_LOADED = False
 
 def load_instrument_map():
     global _INSTRUMENT_MAP, _INSTRUMENT_LOADED
@@ -226,14 +227,57 @@ def load_instrument_map():
         print(f"Instrument Master loaded: {count} NSE_EQ symbols")
         if "RELIANCE" in _INSTRUMENT_MAP:
             print(f"RELIANCE key: {_INSTRUMENT_MAP['RELIANCE']}")
-        for s in ["TATACARS", "LTIM", "JWL", "FINOLEXIND", "PRISMJOHNSON", "DALBHARAT", "BAJAJ-AUTO", "ICICIPRULI"]:
-            if s in _INSTRUMENT_MAP:
-                print(f"Map check {s} -> {_INSTRUMENT_MAP[s]}")
-            else:
-                print(f"Map MISSING {s} (delisted or renamed, will use Yahoo fallback)")
         return _INSTRUMENT_MAP
     except Exception as e:
         print(f"Instrument Master load err: {e}")
+        return {}
+
+def load_nse_isin_map():
+    # V20.9: Second source for symbols missing in Upstox Master - NSE EQUITY_L.csv has SYMBOL + ISIN
+    global _NSE_ISIN_MAP, _NSE_ISIN_LOADED
+    if _NSE_ISIN_LOADED:
+        return _NSE_ISIN_MAP
+    _NSE_ISIN_LOADED = True
+    try:
+        print("Loading NSE EQUITY_L.csv for missing symbols...")
+        url = "https://archives.nseindia.com/content/equities/EQUITY_L.csv"
+        headers = {"User-Agent": "Mozilla/5.0", "Accept": "text/csv", "Accept-Language": "en-US"}
+        r = requests.get(url, headers=headers, timeout=30)
+        if r.status_code != 200:
+            print(f"NSE EQUITY_L download failed: {r.status_code}")
+            return {}
+        df = pd.read_csv(io.StringIO(r.text))
+        # Columns are SYMBOL, NAME OF COMPANY, SERIES, DATE OF LISTING, PAID UP VALUE, MARKET LOT, ISIN NUMBER, FACE VALUE
+        sym_col = None
+        isin_col = None
+        for c in df.columns:
+            cl = str(c).strip().upper()
+            if cl == "SYMBOL":
+                sym_col = c
+            if "ISIN" in cl:
+                isin_col = c
+        if sym_col is None or isin_col is None:
+            print(f"NSE CSV columns not found: {list(df.columns)}")
+            return {}
+        count = 0
+        for _, row in df.iterrows():
+            try:
+                sym = str(row[sym_col]).strip().upper()
+                isin = str(row[isin_col]).strip().upper()
+                if sym and isin and isin.startswith("INE"):
+                    _NSE_ISIN_MAP[sym] = isin
+                    count += 1
+            except Exception:
+                continue
+        print(f"NSE ISIN map loaded: {count} symbols")
+        for s in ["TATACARS", "LTIM", "FINOLEXIND", "PRISMJOHNSON", "ICICIPRULI"]:
+            if s in _NSE_ISIN_MAP:
+                print(f"NSE ISIN check {s} -> {_NSE_ISIN_MAP[s]}")
+            else:
+                print(f"NSE ISIN MISSING {s}")
+        return _NSE_ISIN_MAP
+    except Exception as e:
+        print(f"NSE ISIN load err: {e}")
         return {}
 
 def upstox_headers():
@@ -260,6 +304,16 @@ def to_upstox_key(symbol):
     for c in candidates:
         if c in m:
             return m[c]
+    # V20.9: Fallback to NSE ISIN map for symbols missing in Upstox Master
+    nse_map = load_nse_isin_map()
+    for c in candidates:
+        if c in nse_map:
+            isin = nse_map[c]
+            key = f"NSE_EQ|{isin}"
+            # Cache it so next time it is found in instrument map
+            _INSTRUMENT_MAP[c] = key
+            _INSTRUMENT_MAP[base] = key
+            return key
     return f"NSE_EQ|{base}"
 
 def upstox_live_price(instrument_key):
@@ -307,6 +361,18 @@ def resample_to_15m(df_1m):
         print(f"Resample 15m err {e}")
         return None
 
+def resample_to_1h(df_30m):
+    # V20.9: 1h = 2 x 30m
+    if df_30m is None or len(df_30m) < 2:
+        return None
+    try:
+        ohlc = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
+        df1h = df_30m.copy().resample("1h").agg(ohlc).dropna()
+        return df1h
+    except Exception as e:
+        print(f"Resample 1h err {e}")
+        return None
+
 def get_upstox_candles(symbol, interval="day", days_back=365):
     global UPSTOX_SUCCESS_COUNT, UPSTOX_FAIL_COUNT
     if not UPSTOX_ENABLED:
@@ -333,14 +399,31 @@ def get_upstox_candles(symbol, interval="day", days_back=365):
             if df1 is None:
                 return None
             return resample_to_15m(df1)
-        if interval in ["30minute", "1hour"]:
-            url = f"{UPSTOX_BASE}/historical-candle/intraday/{ikey_enc}/{interval}"
+        if interval == "1hour":
+            # V20.9 FIX: Upstox Intraday only allows 1minute / 30minute, NOT 1hour
+            # Fetch 30minute and resample to 1h
+            url = f"{UPSTOX_BASE}/historical-candle/intraday/{ikey_enc}/30minute"
+            r = requests.get(url, headers=upstox_headers(), timeout=20)
+            if r.status_code != 200:
+                if r.status_code == 400 and "Invalid Instrument" in r.text:
+                    return None
+                UPSTOX_FAIL_COUNT += 1
+                if UPSTOX_FAIL_COUNT <= 5:
+                    print(f"Upstox 30m for 1h FAIL {symbol} key={ikey} Status {r.status_code} Body {r.text[:200]}")
+                return None
+            UPSTOX_SUCCESS_COUNT += 1
+            candles = r.json().get("data", {}).get("candles", [])
+            df30 = upstox_candles_to_df(candles)
+            if df30 is None:
+                return None
+            return resample_to_1h(df30)
+        if interval == "30minute":
+            url = f"{UPSTOX_BASE}/historical-candle/intraday/{ikey_enc}/30minute"
             r = requests.get(url, headers=upstox_headers(), timeout=20)
         else:
             url = f"{UPSTOX_BASE}/historical-candle/{ikey_enc}/{interval}/{to_date}/{from_date}"
             r = requests.get(url, headers=upstox_headers(), timeout=25)
         if r.status_code != 200:
-            # V20.8: Renamed / delisted symbols return 400 Invalid Instrument - not a token error, silently fallback
             if r.status_code == 400 and "Invalid Instrument" in r.text:
                 return None
             UPSTOX_FAIL_COUNT += 1
@@ -354,7 +437,6 @@ def get_upstox_candles(symbol, interval="day", days_back=365):
         print(f"Upstox candle err {symbol} {e}")
         return None
 
-# V20.8: Corrected symbol list - Old short names replaced with new Upstox names
 _NIFTY500_RAW = ["RELIANCE","TCS","INFY","HDFCBANK","ICICIBANK","SBIN","TATACARS","ETERNAL","CDSL","PNB","KALYANKJIL","TITAN","ITC","LT","AXISBANK","KOTAKBANK","BAJFINANCE","HINDUNILVR","MARUTI","TATASTEEL","JSWSTEEL","ULTRACEMCO","ADANIENT","ADANIPORTS","POWERGRID","NTPC","ONGC","COALINDIA","BPCL","IOC","HDFCLIFE","SBILIFE","ICICIPRULI","BAJAJFINSV","M&M","EICHERMOT","HEROMOTOCO","BAJAJ-AUTO","APOLLOHOSP","DIVISLAB","SUNPHARMA","CIPLA","DRREDDY","GRASIM","HINDALCO","VEDL","TATAPOWER","ADANIGREEN","ADANIPOWER","IRFC","RVNL","HAL","BEL","BDL","MAZDOCK","COCHINSHIP","BHEL","NHPC","SJVN","PFC","RECLTD","HUDCO","NBCC","IRCON","RAILTEL","TITAGARH","JWL","GENSOL","SUZLON","IREDA","TATATECH","TATAELXSI","KPITTECH","PERSISTENT","COFORGE","LTIM","MPHASIS","TECHM","WIPRO","HCLTECH","ETERNAL","PAYTM","NYKAA","POLICYBZR","DELHIVERY","DMART","TRENT","VBL","NESTLEIND","BRITANNIA","DABUR","MARICO","GODREJCP","COLPAL","TATACONSUM","HATSUN","PAGEIND","RELAXO","CAMPUS","BATAINDIA","METROBRANDS","KAYNES","DIXON","AMBER","PGEL","SYRMA","CROMPTON","HAVELLS","POLYCAB","KEI","FINOLEXIND","SUPREMEIND","ASTRAL","APLAPOLLO","JINDALSTEL","SAIL","NMDC","NATIONALUM","HINDCOPPER","MOIL","GMDCLTD","MANGLMCEM","RAMCOCEM","SHREECEM","ACC","AMBUJACEM","DALBHARAT","JKCEMENT","STAR","ORIENTCEM","HEIDELBERG","PRISMJOHNSON","SAGCEM","INDIACEM","CERA","KAJARIA","SOMANYCERA","HSIL","RAJESHEXPO","THANGAMAYIL","KALYANKJIL","PNBGILTS","PNBHOUSING","CANFIN","LICHSGFIN","GICHSGFIN","REPCOHOME","AAVAS","HOMEFIRST","APTUS","MANAPPURAM","MUTHOOTFIN","IIFL","CHOLAFIN","SHRIRAMFIN","MAHABANK","CENTRALBK","UCOBANK","MAHABANK","INDIANB","IOB","PSB","J&KBANK","KARURVYSYA","FEDERALBNK","RBLBANK","IDFCFIRSTB","YESBANK","BANDHANBNK","CSBBANK","DCBBANK","CUB","TMB","KTKBANK","SOUTHBANK","INDUSINDBK","AUBANK","EQUITASBNK","UJJIVANSFB","CAPITALSFB","ESAFSFB","JANASFB","SURYODAY","SPANDANA","CREDITACC","ARMANFIN","FIVESTAR","SATIN","UJJIVANSFB","MUTHOOTFIN","MASFIN","PAISALO","CAPRIGLOBAL","PEL","JMFINANCIL","MOTILALOFS","ANGELONE","BSE","MCX","CDSL","NSDL","CAMS","KFINTECH","ANANDRATHI","NUVAMA","360ONE","IIFLSEC","GEOJITFSL","SMCGLOBAL","SHAREINDIA","EMKAY","MONARCH","PRUDENT","DPABHUSHAN","MANINFRA","OBEROIRLTY","PRESTIGE","BRIGADE","SOBHA","GODREJPROP","DLF","PHOENIXLTD","MACPOWER","ASHIANA","SUNTERRA","SHRIRAMPROP","PURVA","ARVIND","VARDHMAN","TRIDENT","WELSPUNLIV","ICIL","GOKEX","RAYMOND","KPRMILL","PAGEIND","WELCORP","JINDALSAW","RATNAMANI","MAHSEAMLES","APLAPOLLO","JTLIND","MANAKSIA","JINDALPOLY","HIMATSEIDE","BANSWRAS","RSWM","DONEAR","ALOKINDS","FILATEX","VTL","SUTLEJTEX","NITINSPIN","GHCL","GHCLTEXTIL","VARDHMANACR","INDORAMA","JBFIND","GRSE","GRSE","PARADEEP","FACT","RCF","GSFC","GNFC","DEEPAKFERT","ZUARI","MANGCHE","CHAMBLFERT","NFL","KRIBHCO","COROMANDEL","UPL","PIIND","SUMICHEM","ATUL","AARTIIND","DEEPAKNTR","FINEORG","ALKYLAMINE","BALAMINES","VINATIORGA","CLEAN","ROSSARI","NEOGEN","ANURAS","GOPAL","LXCHEM","TATACHEM","DCMSHRIRAM","TATAGU","IGL","MGL","GUJGASLTD","PETRONET","GAIL","OIL","MRPL","CHENNPETRO","NRL","BALMERLAWRIE","GULFOILLUB","CASTROLIND","SAVITA","APARINDS","TIDEWATER","PANAMAPET","GANDHAR","MORGANITE","CARBORUNIV","GRINDWELL","WENDT","MMTC","STCINDIA","KIOCL","FERRO","IMFA","SHAKTIPUMP","JSL","JINDALSTEL"]
 NIFTY500 = list(dict.fromkeys(_NIFTY500_RAW))
 
@@ -938,7 +1020,7 @@ def build_msg(market, results, bala_list, paper_updates=None):
     now_ist = datetime.now(IST)
     now_str = now_ist.strftime("%d-%m %I:%M %p IST")
     data_src = "Upstox Live" if UPSTOX_ENABLED else "Yahoo Fallback"
-    msg = f"MASTER V20.8 - {now_str} - DAY + SWING TRADING\nData: {data_src} | Upstox Success={UPSTOX_SUCCESS_COUNT} Fail={UPSTOX_FAIL_COUNT}\n"
+    msg = f"MASTER V20.9 - {now_str} - DAY + SWING TRADING\nData: {data_src} | Upstox Success={UPSTOX_SUCCESS_COUNT} Fail={UPSTOX_FAIL_COUNT}\n"
     msg += f"Market: {market['direction']} | Nifty:{market['nifty_cmp']:.0f} RSI:{market['nifty_rsi']:.0f} Bull:{market['bull_score']}/5\n"
     if market.get("overheated"):
         msg += "⚠️ NIFTY OVERHEATED (RSI>75) - Chase mat karo, Pullback / AVWP Entry ka wait karo\n"
@@ -1018,9 +1100,10 @@ def build_msg(market, results, bala_list, paper_updates=None):
 
 def main():
     now_ist = datetime.now(IST)
-    print(f"V20.8 Start {now_ist.strftime('%d-%m-%Y %H:%M %A IST')} Scan:DAY_SWING Chats:{CHAT_IDS}")
+    print(f"V20.9 Start {now_ist.strftime('%d-%m-%Y %H:%M %A IST')} Scan:DAY_SWING Chats:{CHAT_IDS}")
     try:
         load_instrument_map()
+        load_nse_isin_map()
         paper_updates = []
         try:
             paper_updates = check_paper_trades()
@@ -1037,7 +1120,7 @@ def main():
             f_weekly = ex.submit(WeeklyAgent().run, list(data_dict.keys()))
             tb_list = f_tb.result()
             bala_list = f_weekly.result()
-        print("V20.8 Bala AVWP check Top 30 - With Strong Trend + Fresh Cross...")
+        print("V20.9 Bala AVWP check Top 30 - With Strong Trend + Fresh Cross...")
         for r in tb_list[:30]:
             try:
                 df_d = data_dict.get(r["symbol"])
@@ -1078,12 +1161,12 @@ def main():
                 except Exception as e:
                     print(f"Paper record skip {r.get('symbol')} {e}")
         MessengerAgent().run(market, final_list, bala_list, paper_updates=paper_updates)
-        print(f"V20.8 All Agents Done | Upstox Final: Success={UPSTOX_SUCCESS_COUNT} Fail={UPSTOX_FAIL_COUNT}")
+        print(f"V20.9 All Agents Done | Upstox Final: Success={UPSTOX_SUCCESS_COUNT} Fail={UPSTOX_FAIL_COUNT}")
     except Exception as e:
-        print(f"V20.8 CRASH {e}")
+        print(f"V20.9 CRASH {e}")
         traceback.print_exc()
         try:
-            send_telegram(f"MASTER V20.8 CRASHED but handled: {e} Time: {now_ist}")
+            send_telegram(f"MASTER V20.9 CRASHED but handled: {e} Time: {now_ist}")
         except Exception:
             pass
 
