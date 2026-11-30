@@ -1,16 +1,22 @@
-# BALA V1.8 FINAL - FRESH CROSS 0.25% + RET-200 + PROXY + PRE 9:20
-# FIXED FOR UPSTOX ANALYTICAL TOKEN (1-Year)
-# V1.8 Fixes:
-# 1. Upstox Intraday: 15minute not allowed, only 1minute / 30minute. Now fetches 1minute and resamples to 15minute.
-# 2. Instrument Master preloaded before threads, fixes race condition where first calls used wrong key.
-# 3. Yahoo renamed symbols map added, fixes false delisted errors.
-# 4. DATA_LIVE_FLAG based on Upstox success count.
+# BALA V1.9 FINAL - FRESH CROSS 0.25% + RET-200 + PROXY + PRE 9:20
+# COMPLETE REWRITE - NO PATCH NEEDED
+# Fixed for Upstox Analytical Token (1-Year, V2 API)
+# Fixes in V1.9:
+# 1. Base URL = v2, Analytical Token compatible
+# 2. Instrument Key via Instrument Master + Hard Overrides, hyphen bug fixed
+# 3. 15m via Upstox 1m resampled to 15m, because Upstox Intraday only allows 1m / 30m
+# 4. Instrument Master preloaded before threads
+# 5. Yahoo warnings suppressed, threads=False, Yahoo renamed map
+# 6. DATA_LIVE_FLAG based on Upstox success count
 # FRESH CROSS 0.25% RULE (Unchanged):
 # 1. Prev Candle: EMA200 >= EMA400*0.9975 AND EMA200 <= EMA400
 # 2. Now: EMA200 >= EMA400 (Cross done)
 # 3. Price: EMA200 within 0.25% - Price >= EMA200*0.9975 AND Price <= EMA200*1.0025
 # RET-200: Weekly EMA8>EMA20 Squeeze <=0.5% + Price near EMA200 0.5% + HILEGA
-import os, sys, time, math, traceback, csv, argparse, gzip, json
+import os, sys, time, math, traceback, csv, argparse, gzip, json, warnings, logging
+warnings.filterwarnings("ignore")
+logging.getLogger("yfinance").setLevel(logging.CRITICAL)
+logging.getLogger("urllib3").setLevel(logging.CRITICAL)
 from datetime import datetime, timedelta, timezone
 import numpy as np
 import pandas as pd
@@ -26,10 +32,8 @@ except Exception:
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "") or os.getenv("TELEGRAM_FNO_BOT_TOKEN", "")
 CHAT_FROM_ENV = os.getenv("TELEGRAM_CHAT_ID", "") or os.getenv("TELEGRAM_FNO_CHAT_ID", "")
-# V1.8: Support both secret names. Analytical Token is preferred.
 UPSTOX_TOKEN = os.getenv("UPSTOX_ANALYTICAL_TOKEN", "") or os.getenv("UPSTOX_ACCESS_TOKEN", "")
 UPSTOX_ENABLED = bool(UPSTOX_TOKEN and len(UPSTOX_TOKEN.strip()) > 10)
-# V1.8: Analytical Token works on v2, NOT v3
 UPSTOX_BASE = "https://api.upstox.com/v2"
 
 SCAN_START_TIME = datetime.now(IST)
@@ -53,7 +57,7 @@ def get_stamp():
 def get_scan_header(mode_label):
     now, ts, run_txt, sha_txt = get_stamp()
     live_txt = "[LIVE]" if DATA_LIVE_FLAG else "[NOT LIVE]"
-    return f"BALA V1.8 - SCAN: {SCAN_START_STR} | SENT: {ts} | {mode_label}{run_txt}{sha_txt}", live_txt
+    return f"BALA V1.9 - SCAN: {SCAN_START_STR} | SENT: {ts} | {mode_label}{run_txt}{sha_txt}", live_txt
 
 CHAT_IDS = []
 _raw_ids = []
@@ -66,7 +70,7 @@ for fid in ["5239892901", "9000971028"]:
     if fid not in _raw_ids:
         _raw_ids.append(fid)
 CHAT_IDS = _raw_ids
-print(f"BALA V1.8 Targets: {CHAT_IDS} | Upstox Enabled: {UPSTOX_ENABLED} | Token Len: {len(UPSTOX_TOKEN) if UPSTOX_TOKEN else 0} | Base: {UPSTOX_BASE} | Run #{GITHUB_RUN_NUMBER} | SCAN START {SCAN_START_STR} | SEND_TELEGRAM={SEND_TELEGRAM}")
+print(f"BALA V1.9 Targets: {CHAT_IDS} | Upstox Enabled: {UPSTOX_ENABLED} | Token Len: {len(UPSTOX_TOKEN) if UPSTOX_TOKEN else 0} | Base: {UPSTOX_BASE} | Run #{GITHUB_RUN_NUMBER} | SCAN START {SCAN_START_STR} | SEND_TELEGRAM={SEND_TELEGRAM}")
 
 PAPER_FILE = "paper_trades_fresh_cross.csv"
 PAPER_QTY = 100
@@ -74,62 +78,39 @@ PAPER_QTY = 100
 _NIFTY500_RAW = ["RELIANCE","TCS","INFY","HDFCBANK","ICICIBANK","SBIN","TATAMOTORS","ETERNAL","CDSL","PNB","KALYANKJIL","TITAN","ITC","LT","AXISBANK","KOTAKBANK","BAJFINANCE","HINDUNILVR","MARUTI","TATASTEEL","JSWSTEEL","ULTRACEMCO","ADANIENT","ADANIPORTS","POWERGRID","NTPC","ONGC","COALINDIA","BPCL","IOC","HDFCLIFE","SBILIFE","ICICIPRULI","BAJAJFINSV","M&M","EICHERMOT","HEROMOTOCO","BAJAJ-AUTO","APOLLOHOSP","DIVISLAB","SUNPHARMA","CIPLA","DRREDDY","GRASIM","HINDALCO","VEDL","TATAPOWER","ADANIGREEN","ADANIPOWER","IRFC","RVNL","HAL","BEL","BDL","MAZAGON","COCHINSHIP","BHEL","NHPC","SJVN","PFC","RECLTD","HUDCO","NBCC","IRCON","RAILTEL","TITAGARH","JUPITERWAGONS","GENSOL","SUZLON","IREDA","TATATECH","TATAELXSI","KPITTECH","PERSISTENT","COFORGE","LTIM","MPHASIS","TECHM","WIPRO","HCLTECH","ZOMATO","PAYTM","NYKAA","POLICYBZR","DELHIVERY","DMART","TRENT","VBL","NESTLEIND","BRITANNIA","DABUR","MARICO","GODREJCP","COLPAL","TATACONSUM","HATSUN","PAGEIND","RELAXO","CAMPUS","BATAINDIA","METROBRANDS","KAYNES","DIXON","AMBER","PGEL","SYRMA","CROMPTON","HAVELLS","POLYCAB","KEI","FINOLEX","SUPREMEIND","ASTRAL","APLAPOLLO","JINDALSTEL","SAIL","NMDC","NATIONALUM","HINDCOPPER","MOIL","GMDCLTD","MANGLMCEM","RAMCOCEM","SHREECEM","ACC","AMBUJACEM","DALMIABHA","JKCEMENT","STAR","ORIENTCEM","HEIDELBERG","PRISMJOHN","SAGAR","INDIACEM","CERA","KAJARIA","SOMANY","HSIL","RAJESHEXPO","THANGAMAYIL","KALYAN","PNBGILTS","PNBHOUSING","CANFIN","LICHSGFIN","GICHSGFIN","REPCOHOME","AAVAS","HOMEFIRST","APTUS","MANAPPURAM","MUTHOOTFIN","IIFL","CHOLAFIN","SHRIRAMFIN","MAHABANK","CENTRALBK","UCOBANK","BANKOFMAHA","INDIANB","IOB","PSB","J&KBANK","KARURVYSYA","FEDERALBNK","RBLBANK","IDFCFIRSTB","YESBANK","BANDHANBNK","CSBBANK","DCBBANK","CUB","TMB","KARNATAKA","SOUTHBANK","INDUSINDBK","AUBANK","EQUITASBNK","UJJIVANSFB","CAPITALSFB","ESAFSFB","JANA","SURYO","SPANDANA","CREDITACC","ARMAN","FIVE-STAR","SATIN","UJJIVAN","MFIN","MASFIN","PAISALO","CAPRIGLOBAL","PIRAMAL","JMFINANCIL","MOTILALOFS","ANGELONE","BSE","MCX","CDSL","NSDL","CAMS","KFINTECH","ANANDRATHI","NUVAMA","360ONE","IIFLSEC","GEOJIT","SMC","SHAREINDIA","EMKAY","MONARCH","PRUDENT","DPABHUSHAN","MANINFRA","OBEROIRLTY","PRESTIGE","BRIGADE","SOBHA","GODREJPROP","DLF","PHOENIXLTD","MACPOWER","ASHIANA","SUNTERRA","SHRIRAMPROP","PURAVANKARA","ARVIND","VARDHMAN","TRIDENT","WELSPUNLIV","INDOCOUNT","GOKEX","RAYMOND","KPRMILL","PAGE","WELCORP","JINDALSAW","RATNAMANI","MAHSEAMLES","APL","JTLIND","MANAKSIA","JINDALPOLY","HIMATSEIDE","BANSWRAS","RSWM","DONEAR","ALOKINDS","FILATEX","VTL","SUTLEJTEX","NITINSPIN","GHCL","GHCLTEXTIL","VARDHMANACR","INDORAMA","JBF","GARDENREACH","GRSE","PARADEEP","FACT","RCF","GSFC","GNFC","DEEPAKFERT","ZUARI","MANGCHE","CHAMBLFERT","NFL","KRIBHCO","COROMANDEL","UPL","PIIND","SUMICHEM","ATUL","AARTIIND","DEEPAKNTR","FINEORG","ALKYLAMINE","BALAMINES","VINATIORGA","CLEAN","ROSSARI","NEOGEN","ANURAS","GOPAL","LAXMI","TATACHEM","DCMSHRIRAM","TATAGU","IGL","MGL","GUJGASLTD","PETRONET","GAIL","OIL","MRPL","CHENNPETRO","NRL","BALMERLAWRIE","GULFOILLUB","CASTROLIND","SAVITA","APARINDS","TIDEWATER","PANAMAPET","GANDHARTU","MORGANITE","CARBORUNIV","GRINDWELL","WENDT","MMTC","STCINDIA","KIOCL","FERRO","IMFA","SHAKTI","JSL","JINDALSTEL"]
 NIFTY500 = list(dict.fromkeys(_NIFTY500_RAW))
 
-# V1.8: Yahoo renamed symbols map - Fixes false delisted errors
+# Yahoo renamed symbols map
 YAHOO_MAP = {
-    "ZOMATO": "ETERNAL",
-    "MAZAGON": "MAZDOCK",
-    "MAZDOCK": "MAZDOCK",
-    "TATAMOTORS": "TATAMOTORS",
-    "LTIM": "LTIM",
-    "JUPITERWAGONS": "JUPITERWAGONS",
-    "METROBRANDS": "METROBRANDS",
-    "FINOLEX": "FINOLEXIND",
-    "DALMIABHA": "DALMIABHA",
-    "PRISMJOHN": "PRISMJOHNSON",
-    "SAGAR": "SAGCEM",
-    "KAJARIA": "KAJARIA",
-    "SOMANY": "SOMANYCERA",
-    "HSIL": "HSIL",
-    "KALYAN": "KALYANKJIL",
-    "CANFIN": "CANFIN",
-    "THANGAMAYIL": "THANGAMAYIL",
-    "BANKOFMAHA": "MAHABANK",
-    "KARNATAKA": "KTKBANK",
-    "JANA": "JANASFB",
-    "SURYO": "SURYODAY",
-    "ARMAN": "ARMANFIN",
-    "UJJIVAN": "UJJIVANSFB",
-    "FIVE-STAR": "FIVESTAR",
-    "PIRAMAL": "PEL",
-    "MFIN": "MUTHOOTFIN",
-    "CAPRIGLOBAL": "CAPRIGLOBAL",
-    "NSDL": "NSDL",
-    "IIFLSEC": "IIFLSEC",
-    "GEOJIT": "GEOJITFSL",
-    "SMC": "SMCGLOBAL",
-    "SHRIRAMPROP": "SHRIRAMPROP",
-    "SUNTERRA": "SUNTERRA",
-    "PURAVANKARA": "PURVA",
-    "VARDHMAN": "VARDHMAN",
-    "INDOCOUNT": "ICIL",
-    "PAGE": "PAGEIND",
-    "APL": "APLAPOLLO",
-    "VARDHMANACR": "VARDHMANACR",
-    "JBF": "JBFIND",
-    "GARDENREACH": "GRSE",
-    "MANGCHE": "MANGCHE",
-    "KRIBHCO": "KRIBHCO",
-    "LAXMI": "LXCHEM",
-    "TATAGU": "TATAGU",
-    "GUJGASLTD": "GUJGASLTD",
-    "BALMERLAWRIE": "BALMERLAWRIE",
-    "SAVITA": "SAVITA",
-    "TIDEWATER": "TIDEWATER",
-    "MORGANITE": "MORGANITE",
-    "GANDHARTU": "GANDHAR",
-    "FERRO": "FERRO",
-    "SHAKTI": "SHAKTIPUMP",
-    "ICICIPRULI": "ICICIPRULI",
+    "ZOMATO": "ETERNAL", "MAZAGON": "MAZDOCK", "MAZDOCK": "MAZDOCK",
+    "TATAMOTORS": "TATAMOTORS", "LTIM": "LTIM", "JUPITERWAGONS": "JUPITERWAGONS",
+    "METROBRANDS": "METROBRANDS", "FINOLEX": "FINOLEXIND", "DALMIABHA": "DALMIABHA",
+    "PRISMJOHN": "PRISMJOHNSON", "SAGAR": "SAGCEM", "KAJARIA": "KAJARIA",
+    "SOMANY": "SOMANYCERA", "HSIL": "HSIL", "KALYAN": "KALYANKJIL",
+    "CANFIN": "CANFIN", "THANGAMAYIL": "THANGAMAYIL", "BANKOFMAHA": "MAHABANK",
+    "KARNATAKA": "KTKBANK", "JANA": "JANASFB", "SURYO": "SURYODAY",
+    "ARMAN": "ARMANFIN", "UJJIVAN": "UJJIVANSFB", "FIVE-STAR": "FIVESTAR",
+    "PIRAMAL": "PEL", "MFIN": "MUTHOOTFIN", "CAPRIGLOBAL": "CAPRIGLOBAL",
+    "NSDL": "NSDL", "IIFLSEC": "IIFLSEC", "GEOJIT": "GEOJITFSL", "SMC": "SMCGLOBAL",
+    "SHRIRAMPROP": "SHRIRAMPROP", "SUNTERRA": "SUNTERRA", "PURAVANKARA": "PURVA",
+    "VARDHMAN": "VARDHMAN", "INDOCOUNT": "ICIL", "PAGE": "PAGEIND",
+    "APL": "APLAPOLLO", "VARDHMANACR": "VARDHMANACR", "JBF": "JBFIND",
+    "GARDENREACH": "GRSE", "MANGCHE": "MANGCHE", "KRIBHCO": "KRIBHCO",
+    "LAXMI": "LXCHEM", "TATAGU": "TATAGU", "GUJGASLTD": "GUJGASLTD",
+    "BALMERLAWRIE": "BALMERLAWRIE", "SAVITA": "SAVITA", "TIDEWATER": "TIDEWATER",
+    "MORGANITE": "MORGANITE", "GANDHARTU": "GANDHAR", "FERRO": "FERRO",
+    "SHAKTI": "SHAKTIPUMP", "ICICIPRULI": "ICICIPRULI",
+}
+
+# Upstox hard overrides for symbols with changed ISIN
+UPSTOX_KEY_OVERRIDES = {
+    "BAJAJ-AUTO": "NSE_EQ|INE917I01010",
+    "TATAMOTORS": "NSE_EQ|INE066A01013",
+    "ICICIPRULI": "NSE_EQ|INE726G01019",
+    "ZOMATO": "NSE_EQ|INE758T01015",
+    "ETERNAL": "NSE_EQ|INE758T01015",
+    "MAZAGON": "NSE_EQ|INE457A01014",
+    "MAZDOCK": "NSE_EQ|INE457A01014",
+    "J&KBANK": "NSE_EQ|INE168A01017",
+    "RELIANCE": "NSE_EQ|INE002A01018",
 }
 
 def safe_float(x, default=0.0):
@@ -187,7 +168,7 @@ def calc_atr(df, n=14):
     except Exception:
         return pd.Series([0] * len(df), index=df.index)
 
-# ========== V1.8 UPSTOX INSTRUMENT MASTER ==========
+# ========== UPSTOX INSTRUMENT MASTER ==========
 _INSTRUMENT_MAP = {}
 _INSTRUMENT_LOADED = False
 
@@ -233,10 +214,18 @@ def to_upstox_key(symbol):
         return "NSE_INDEX|Nifty 50"
     if symbol == "^NSEBANK":
         return "NSE_INDEX|Nifty Bank"
-    base = symbol.replace(".NS", "").replace("-", "_").upper()
+    base = symbol.replace(".NS", "").upper()
+    if base in UPSTOX_KEY_OVERRIDES:
+        return UPSTOX_KEY_OVERRIDES[base]
     m = load_instrument_map()
     if base in m:
         return m[base]
+    alt1 = base.replace("-", "_")
+    alt2 = base.replace("_", "-")
+    if alt1 in m:
+        return m[alt1]
+    if alt2 in m:
+        return m[alt2]
     return f"NSE_EQ|{base}"
 
 def upstox_live_price(instrument_key):
@@ -300,14 +289,13 @@ def get_upstox_candles(symbol, interval="day", days_back=365):
         now = datetime.now(IST)
         to_date = now.strftime("%Y-%m-%d")
         from_date = (now - timedelta(days=days_back)).strftime("%Y-%m-%d")
-        # V1.8 FIX: Upstox Intraday only allows 1minute / 30minute, NOT 15minute
         if interval == "15minute":
             url = f"{UPSTOX_BASE}/historical-candle/intraday/{ikey}/1minute"
             r = requests.get(url, headers=upstox_headers(), timeout=25)
             if r.status_code != 200:
                 UPSTOX_FAIL_COUNT += 1
                 if UPSTOX_FAIL_COUNT <= 3:
-                    print(f"Upstox 1m FAIL {symbol} Status {r.status_code} Body {r.text[:200]}")
+                    print(f"Upstox 1m FAIL {symbol} key={ikey} Status {r.status_code} Body {r.text[:200]}")
                 return None
             UPSTOX_SUCCESS_COUNT += 1
             candles = r.json().get("data", {}).get("candles", [])
@@ -359,7 +347,7 @@ def get_data_safe(symbol, period="1y", interval="1d"):
             return flatten_df(df)
     try:
         ticker = symbol if symbol.startswith("^") else YAHOO_MAP.get(symbol, symbol) + ".NS"
-        df = yf.download(ticker, period=period, interval=interval, progress=False, auto_adjust=False, timeout=25)
+        df = yf.download(ticker, period=period, interval=interval, progress=False, auto_adjust=False, timeout=25, threads=False)
         df = flatten_df(df)
         if df is None or len(df) < 50:
             return None
@@ -368,7 +356,6 @@ def get_data_safe(symbol, period="1y", interval="1d"):
         return None
 
 def get_15m_df(symbol):
-    # V1.8: Upstox 1m resampled to 15m is primary. Yahoo is only fallback.
     if UPSTOX_ENABLED:
         try:
             df_up = get_upstox_candles(symbol, "15minute", 5)
@@ -378,7 +365,7 @@ def get_15m_df(symbol):
                     return df_up
                 try:
                     ticker = YAHOO_MAP.get(symbol, symbol) + ".NS"
-                    df_y = yf.download(ticker, period="5d", interval="15m", progress=False, auto_adjust=True, timeout=25)
+                    df_y = yf.download(ticker, period="5d", interval="15m", progress=False, auto_adjust=True, timeout=25, threads=False)
                     df_y = flatten_df(df_y)
                     if df_y is not None and len(df_y) >= 100:
                         last_up_close = safe_float(df_up["Close"].iloc[-1])
@@ -392,7 +379,7 @@ def get_15m_df(symbol):
             print(f"15m Upstox try err {symbol} {e}")
     try:
         ticker = YAHOO_MAP.get(symbol, symbol) + ".NS"
-        df = yf.download(ticker, period="5d", interval="15m", progress=False, auto_adjust=True, timeout=25)
+        df = yf.download(ticker, period="5d", interval="15m", progress=False, auto_adjust=True, timeout=25, threads=False)
         df = flatten_df(df)
         if df is None or len(df) < 50:
             return None
@@ -772,7 +759,7 @@ def main():
     parser.add_argument("--mode", default="auto", choices=["auto", "full", "quick", "pre"])
     args = parser.parse_args()
     now_ist = datetime.now(IST)
-    print(f"BALA V1.8 Start {now_ist.strftime('%d-%m-%Y %H:%M %A IST')} Arg Mode:{args.mode} Run #{GITHUB_RUN_NUMBER} SCAN {SCAN_START_STR}")
+    print(f"BALA V1.9 Start {now_ist.strftime('%d-%m-%Y %H:%M %A IST')} Arg Mode:{args.mode} Run #{GITHUB_RUN_NUMBER} SCAN {SCAN_START_STR}")
     try:
         if args.mode == "auto":
             hh = now_ist.hour; mm = now_ist.minute
@@ -789,7 +776,6 @@ def main():
         else:
             mode = args.mode
         print(f"Resolved Mode: {mode} Time:{now_ist.strftime('%H:%M')}")
-        # V1.8: Preload Instrument Master before threads start
         load_instrument_map()
         market = get_market()
         update_live_flag()
@@ -799,7 +785,7 @@ def main():
             print(f"PRE: {len(pre_list)} candidates")
             msg = build_pre_msg(market, pre_list, "PRE 9:20 AM")
             send_telegram(msg)
-            print("BALA V1.8 PRE Done")
+            print("BALA V1.9 PRE Done")
         elif mode == "full":
             fresh_list, ret_list = scan_fresh_and_ret()
             print(f"Full scan Fresh 0.25% {len(fresh_list)} Ret {len(ret_list)} - Now Proxy...")
@@ -828,7 +814,7 @@ def main():
                 except Exception as e: print(f"Paper skip {e}")
             msg = build_full_msg(market, fresh_list, ret_list, proxy_list, "FULL 9:30 AM")
             send_telegram(msg)
-            print("BALA V1.8 FULL Done")
+            print("BALA V1.9 FULL Done")
         else:
             fresh_list, ret_list = scan_fresh_and_ret()
             update_live_flag()
@@ -850,12 +836,12 @@ def main():
                 except Exception as e: print(f"Paper skip {e}")
             msg = build_quick_msg(market, new_list, "QUICK 15-MIN")
             send_telegram(msg)
-            print("BALA V1.8 QUICK Done - New signal sent")
+            print("BALA V1.9 QUICK Done - New signal sent")
     except Exception as e:
-        print(f"V1.8 CRASH {e}"); traceback.print_exc()
+        print(f"V1.9 CRASH {e}"); traceback.print_exc()
         try:
             header2, live_txt2 = get_scan_header("CRASH")
-            send_telegram(f"{header2}\nBALA V1.8 CRASHED: {e}")
+            send_telegram(f"{header2}\nBALA V1.9 CRASHED: {e}")
         except Exception: pass
 
 if __name__ == "__main__":
