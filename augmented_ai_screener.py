@@ -1,11 +1,19 @@
-# MASTER V20.5 - FINAL CLEAN - BOT 1 = FINDER ONLY
+# MASTER V20.6 - FINAL CLEAN - BOT 1 = FINDER ONLY
 # Job: Find strongest 3 Swing stocks - EARLY ENTRY + SMALL SL + HIGH PROB
 # RUNS ANYTIME - No Time Guard - Manual or 9:55 AM Cron
-# Data: Upstox Live (Primary) + Yahoo Fallback | Telegram: You + Prashant + Nishant
+# Data: Upstox Live (Primary, V2 Analytical Token) + Yahoo Fallback | Telegram: You + Prashant + Nishant
 # Agents: Market, Data, TrueBala, WeeklyMTF, Risk, Messenger + BALA AVWP
 # PAPER TRADING ONLY - No live order, No real GTT. Virtual SL/T1/T2 tracked in paper_trades.csv
-# CHANGELOG V20.5: ONLY Bala AVWP Swing me add - Monthly Strong Trend (Mandatory) + Weekly Pullback Done (Mandatory) + 15m Fresh Crossover EMA200>EMA400 (Bonus +15, Not Mandatory)
-import os, sys, time, math, json, traceback, csv
+# CHANGELOG V20.6: FIXED Upstox for 1-Year Analytical Token
+# - Base v3 -> v2, Token UPSTOX_ACCESS_TOKEN -> UPSTOX_ANALYTICAL_TOKEN
+# - Instrument Key via Instrument Master + Overrides, hyphen bug fixed, pipe URL-encoded
+# - Intraday 15m via 1m resample, because Upstox only allows 1m / 30m
+# - Yahoo warnings suppressed, Yahoo renamed map
+# - Strategy logic unchanged from V20.5
+import os, sys, time, math, json, traceback, csv, gzip, warnings, logging, urllib.parse
+warnings.filterwarnings("ignore")
+logging.getLogger("yfinance").setLevel(logging.CRITICAL)
+logging.getLogger("urllib3").setLevel(logging.CRITICAL)
 from datetime import datetime, timedelta, timezone
 import numpy as np
 import pandas as pd
@@ -21,10 +29,13 @@ except Exception:
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "") or os.getenv("TELEGRAM_FNO_BOT_TOKEN", "")
 CHAT_FROM_ENV = os.getenv("TELEGRAM_CHAT_ID", "") or os.getenv("TELEGRAM_FNO_CHAT_ID", "")
-UPSTOX_TOKEN = os.getenv("UPSTOX_ACCESS_TOKEN", "")
+# V20.6 FIX: Analytical Token first, V2 only
+UPSTOX_TOKEN = os.getenv("UPSTOX_ANALYTICAL_TOKEN", "") or os.getenv("UPSTOX_ACCESS_TOKEN", "")
 UPSTOX_EXPIRY = os.getenv("UPSTOX_TOKEN_EXPIRY", "2027-11-14")
-UPSTOX_ENABLED = bool(UPSTOX_TOKEN)
-UPSTOX_BASE = "https://api.upstox.com/v3"
+UPSTOX_ENABLED = bool(UPSTOX_TOKEN and len(UPSTOX_TOKEN.strip()) > 10)
+UPSTOX_BASE = "https://api.upstox.com/v2"
+UPSTOX_SUCCESS_COUNT = 0
+UPSTOX_FAIL_COUNT = 0
 
 CHAT_IDS = []
 _raw_ids = []
@@ -37,10 +48,44 @@ for fid in ["5239892901", "9000971028"]:
     if fid not in _raw_ids:
         _raw_ids.append(fid)
 CHAT_IDS = _raw_ids
-print(f"V20.5 Telegram Targets: {CHAT_IDS} | Upstox Enabled: {UPSTOX_ENABLED}")
+print(f"V20.6 Telegram Targets: {CHAT_IDS} | Upstox Enabled: {UPSTOX_ENABLED} | Token Len: {len(UPSTOX_TOKEN) if UPSTOX_TOKEN else 0} | Base: {UPSTOX_BASE}")
 
 PAPER_FILE = "paper_trades.csv"
 PAPER_QTY = 100
+
+# Yahoo renamed symbols map
+YAHOO_MAP = {
+    "ZOMATO": "ETERNAL", "MAZAGON": "MAZDOCK", "MAZDOCK": "MAZDOCK",
+    "TATAMOTORS": "TATAMOTORS", "LTIM": "LTIM", "JUPITERWAGONS": "JUPITERWAGONS",
+    "METROBRANDS": "METROBRANDS", "FINOLEX": "FINOLEXIND", "DALMIABHA": "DALMIABHA",
+    "PRISMJOHN": "PRISMJOHNSON", "SAGAR": "SAGCEM", "KAJARIA": "KAJARIA",
+    "SOMANY": "SOMANYCERA", "HSIL": "HSIL", "KALYAN": "KALYANKJIL",
+    "CANFIN": "CANFIN", "THANGAMAYIL": "THANGAMAYIL", "BANKOFMAHA": "MAHABANK",
+    "KARNATAKA": "KTKBANK", "JANA": "JANASFB", "SURYO": "SURYODAY",
+    "ARMAN": "ARMANFIN", "UJJIVAN": "UJJIVANSFB", "FIVE-STAR": "FIVESTAR",
+    "PIRAMAL": "PEL", "MFIN": "MUTHOOTFIN", "CAPRIGLOBAL": "CAPRIGLOBAL",
+    "NSDL": "NSDL", "IIFLSEC": "IIFLSEC", "GEOJIT": "GEOJITFSL", "SMC": "SMCGLOBAL",
+    "SHRIRAMPROP": "SHRIRAMPROP", "SUNTERRA": "SUNTERRA", "PURAVANKARA": "PURVA",
+    "VARDHMAN": "VARDHMAN", "INDOCOUNT": "ICIL", "PAGE": "PAGEIND",
+    "APL": "APLAPOLLO", "VARDHMANACR": "VARDHMANACR", "JBF": "JBFIND",
+    "GARDENREACH": "GRSE", "MANGCHE": "MANGCHE", "KRIBHCO": "KRIBHCO",
+    "LAXMI": "LXCHEM", "TATAGU": "TATAGU", "GUJGASLTD": "GUJGASLTD",
+    "BALMERLAWRIE": "BALMERLAWRIE", "SAVITA": "SAVITA", "TIDEWATER": "TIDEWATER",
+    "MORGANITE": "MORGANITE", "GANDHARTU": "GANDHAR", "FERRO": "FERRO",
+    "SHAKTI": "SHAKTIPUMP", "ICICIPRULI": "ICICIPRULI",
+}
+
+UPSTOX_KEY_OVERRIDES = {
+    "BAJAJ-AUTO": "NSE_EQ|INE917I01010",
+    "TATAMOTORS": "NSE_EQ|INE066A01013",
+    "ICICIPRULI": "NSE_EQ|INE726G01019",
+    "ZOMATO": "NSE_EQ|INE758T01015",
+    "ETERNAL": "NSE_EQ|INE758T01015",
+    "MAZAGON": "NSE_EQ|INE457A01014",
+    "MAZDOCK": "NSE_EQ|INE457A01014",
+    "J&KBANK": "NSE_EQ|INE168A01017",
+    "RELIANCE": "NSE_EQ|INE002A01018",
+}
 
 def swing_gtt_plan(entry_low, entry_high, sl_bot, t1_bot, t2_bot):
     try:
@@ -149,6 +194,44 @@ def check_paper_trades():
         print(f"check_paper_trades err {e}")
         return updates
 
+# ========== V20.6 UPSTOX LAYER - FIXED FOR ANALYTICAL TOKEN ==========
+_INSTRUMENT_MAP = {}
+_INSTRUMENT_LOADED = False
+
+def load_instrument_map():
+    global _INSTRUMENT_MAP, _INSTRUMENT_LOADED
+    if _INSTRUMENT_LOADED:
+        return _INSTRUMENT_MAP
+    _INSTRUMENT_LOADED = True
+    try:
+        print("Loading Upstox Instrument Master...")
+        url = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
+        r = requests.get(url, timeout=60)
+        if r.status_code != 200:
+            print(f"Instrument Master download failed: {r.status_code}")
+            return {}
+        data = gzip.decompress(r.content)
+        items = json.loads(data)
+        count = 0
+        for it in items:
+            try:
+                sym = str(it.get("trading_symbol", "")).upper().replace(".NS", "")
+                key = str(it.get("instrument_key", ""))
+                seg = str(it.get("segment", ""))
+                if sym and key and seg == "NSE_EQ":
+                    if sym not in _INSTRUMENT_MAP:
+                        _INSTRUMENT_MAP[sym] = key
+                        count += 1
+            except Exception:
+                continue
+        print(f"Instrument Master loaded: {count} NSE_EQ symbols")
+        if "RELIANCE" in _INSTRUMENT_MAP:
+            print(f"RELIANCE key: {_INSTRUMENT_MAP['RELIANCE']}")
+        return _INSTRUMENT_MAP
+    except Exception as e:
+        print(f"Instrument Master load err: {e}")
+        return {}
+
 def upstox_headers():
     return {"Authorization": f"Bearer {UPSTOX_TOKEN}", "Accept": "application/json"}
 
@@ -159,20 +242,35 @@ def to_upstox_key(symbol):
         return "NSE_INDEX|Nifty Bank"
     if symbol == "^INDIAVIX":
         return "NSE_INDEX|India VIX"
-    base = symbol.replace(".NS", "").replace("-", "_").upper()
+    base = symbol.replace(".NS", "").upper()
+    if base in UPSTOX_KEY_OVERRIDES:
+        return UPSTOX_KEY_OVERRIDES[base]
+    m = load_instrument_map()
+    if base in m:
+        return m[base]
+    alt1 = base.replace("-", "_")
+    alt2 = base.replace("_", "-")
+    if alt1 in m:
+        return m[alt1]
+    if alt2 in m:
+        return m[alt2]
     return f"NSE_EQ|{base}"
 
 def upstox_live_price(instrument_key):
+    global UPSTOX_SUCCESS_COUNT, UPSTOX_FAIL_COUNT
     if not UPSTOX_ENABLED:
         return None
     try:
         r = requests.get(f"{UPSTOX_BASE}/market-quote/quotes", headers=upstox_headers(), params={"instrument_key": instrument_key}, timeout=10)
         if r.status_code != 200:
+            UPSTOX_FAIL_COUNT += 1
             return None
+        UPSTOX_SUCCESS_COUNT += 1
         d = r.json().get("data", {}).get(instrument_key, {})
         lp = d.get("last_price") or d.get("ltp")
         return float(lp) if lp else None
     except Exception:
+        UPSTOX_FAIL_COUNT += 1
         return None
 
 def upstox_candles_to_df(candles):
@@ -194,23 +292,55 @@ def upstox_candles_to_df(candles):
         print(f"Upstox df convert err {e}")
         return None
 
+def resample_to_15m(df_1m):
+    if df_1m is None or len(df_1m) < 15:
+        return None
+    try:
+        ohlc = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
+        df15 = df_1m.copy().resample("15min").agg(ohlc).dropna()
+        return df15
+    except Exception as e:
+        print(f"Resample 15m err {e}")
+        return None
+
 def get_upstox_candles(symbol, interval="day", days_back=365):
+    global UPSTOX_SUCCESS_COUNT, UPSTOX_FAIL_COUNT
     if not UPSTOX_ENABLED:
         return None
     try:
         ikey = to_upstox_key(symbol)
+        ikey_enc = urllib.parse.quote(ikey, safe="")
         now = datetime.now(IST)
         to_date = now.strftime("%Y-%m-%d")
         from_date = (now - timedelta(days=days_back)).strftime("%Y-%m-%d")
-        if interval in ["30minute", "1hour", "15minute"]:
-            url = f"{UPSTOX_BASE}/market-candle/intraday/{ikey}/{interval}"
+        # V20.6: V2 Intraday only allows 1minute / 30minute, NOT 15minute
+        if interval == "15minute":
+            url = f"{UPSTOX_BASE}/historical-candle/intraday/{ikey_enc}/1minute"
+            r = requests.get(url, headers=upstox_headers(), timeout=25)
+            if r.status_code != 200:
+                UPSTOX_FAIL_COUNT += 1
+                if UPSTOX_FAIL_COUNT <= 3:
+                    print(f"Upstox 1m FAIL {symbol} key={ikey} Status {r.status_code} Body {r.text[:200]}")
+                return None
+            UPSTOX_SUCCESS_COUNT += 1
+            candles = r.json().get("data", {}).get("candles", [])
+            df1 = upstox_candles_to_df(candles)
+            if df1 is None:
+                return None
+            return resample_to_15m(df1)
+        if interval in ["30minute", "1hour"]:
+            url = f"{UPSTOX_BASE}/historical-candle/intraday/{ikey_enc}/{interval}"
             r = requests.get(url, headers=upstox_headers(), timeout=20)
         else:
-            url = f"{UPSTOX_BASE}/market-candle/historical/{ikey}/{interval}/{to_date}/{from_date}"
+            # V20.6: V2 path is historical-candle, NOT market-candle/historical
+            url = f"{UPSTOX_BASE}/historical-candle/{ikey_enc}/{interval}/{to_date}/{from_date}"
             r = requests.get(url, headers=upstox_headers(), timeout=25)
         if r.status_code != 200:
-            print(f"Upstox candle fail {symbol} {interval} {r.status_code} {r.text[:200]}")
+            UPSTOX_FAIL_COUNT += 1
+            if UPSTOX_FAIL_COUNT <= 5:
+                print(f"Upstox candle fail {symbol} key={ikey} interval={interval} Status {r.status_code} Body {r.text[:300]}")
             return None
+        UPSTOX_SUCCESS_COUNT += 1
         candles = r.json().get("data", {}).get("candles", [])
         return upstox_candles_to_df(candles)
     except Exception as e:
@@ -281,15 +411,49 @@ def get_data_safe(symbol, period="1y", interval="1d"):
             try:
                 live = upstox_live_price(to_upstox_key(symbol))
                 if live and live > 0:
-                    df.loc[df.index[-1], "Close"] = live
+                    old_close = safe_float(df["Close"].iloc[-1])
+                    if abs(live - old_close) / old_close * 100 < 5:
+                        df.loc[df.index[-1], "Close"] = live
             except Exception:
                 pass
             return flatten_df(df)
         else:
             print(f"Upstox fail {symbol} {interval} -> Yahoo fallback")
     try:
-        ticker = symbol if symbol.startswith("^") else symbol + ".NS"
-        df = yf.download(ticker, period=period, interval=interval, progress=False, auto_adjust=False, timeout=25)
+        ticker = symbol if symbol.startswith("^") else YAHOO_MAP.get(symbol, symbol) + ".NS"
+        df = yf.download(ticker, period=period, interval=interval, progress=False, auto_adjust=False, timeout=25, threads=False)
+        df = flatten_df(df)
+        if df is None or len(df) < 50:
+            return None
+        return df
+    except Exception:
+        return None
+
+def get_15m_df(symbol):
+    if UPSTOX_ENABLED:
+        try:
+            df_up = get_upstox_candles(symbol, "15minute", 5)
+            if df_up is not None and len(df_up) >= 50:
+                df_up = flatten_df(df_up)
+                if len(df_up) >= 130:
+                    return df_up
+                try:
+                    ticker = YAHOO_MAP.get(symbol, symbol) + ".NS"
+                    df_y = yf.download(ticker, period="5d", interval="15m", progress=False, auto_adjust=True, timeout=25, threads=False)
+                    df_y = flatten_df(df_y)
+                    if df_y is not None and len(df_y) >= 100:
+                        last_up_close = safe_float(df_up["Close"].iloc[-1])
+                        if last_up_close > 0:
+                            df_y.loc[df_y.index[-1], "Close"] = last_up_close
+                        return df_y
+                except Exception:
+                    pass
+                return df_up
+        except Exception as e:
+            print(f"15m Upstox try err {symbol} {e}")
+    try:
+        ticker = YAHOO_MAP.get(symbol, symbol) + ".NS"
+        df = yf.download(ticker, period="5d", interval="15m", progress=False, auto_adjust=True, timeout=25, threads=False)
         df = flatten_df(df)
         if df is None or len(df) < 50:
             return None
@@ -386,13 +550,7 @@ def bala_strong_trend_fresh_cross(sym):
         weekly_ok = (wk_close > wk_ema20) and (wk_close <= wk_ema20 * 1.03) and (wk_close > wk_open) and (wk_close > wk_prev_close)
         if not weekly_ok:
             return {"is_strong": False, "is_fresh": False, "reason": f"Weekly fail Close {wk_close:.0f} EMA20 {wk_ema20:.0f} Open {wk_open:.0f} Prev {wk_prev_close:.0f}", "monthly_rsi": round(mo_rsi, 1)}
-        df_15 = None
-        try:
-            ticker = sym if sym.startswith("^") else sym + ".NS"
-            df_15 = yf.download(ticker, period="5d", interval="15m", progress=False, auto_adjust=True)
-            df_15 = flatten_df(df_15)
-        except Exception:
-            df_15 = None
+        df_15 = get_15m_df(sym)
         if df_15 is None or len(df_15) < 410:
             return {"is_strong": True, "is_fresh": False, "reason": "Strong, no 15m data for cross", "monthly_rsi": round(mo_rsi, 1)}
         e200 = df_15["Close"].ewm(span=200, adjust=False).mean()
@@ -771,7 +929,7 @@ def build_msg(market, results, bala_list, paper_updates=None):
     now_ist = datetime.now(IST)
     now_str = now_ist.strftime("%d-%m %I:%M %p IST")
     data_src = "Upstox Live" if UPSTOX_ENABLED else "Yahoo Fallback"
-    msg = f"MASTER V20.5 - {now_str} - DAY + SWING TRADING\nData: {data_src}\n"
+    msg = f"MASTER V20.6 - {now_str} - DAY + SWING TRADING\nData: {data_src} | Upstox Success={UPSTOX_SUCCESS_COUNT} Fail={UPSTOX_FAIL_COUNT}\n"
     msg += f"Market: {market['direction']} | Nifty:{market['nifty_cmp']:.0f} RSI:{market['nifty_rsi']:.0f} Bull:{market['bull_score']}/5\n"
     if market.get("overheated"):
         msg += "⚠️ NIFTY OVERHEATED (RSI>75) - Chase mat karo, Pullback / AVWP Entry ka wait karo\n"
@@ -851,8 +1009,10 @@ def build_msg(market, results, bala_list, paper_updates=None):
 
 def main():
     now_ist = datetime.now(IST)
-    print(f"V20.5 Start {now_ist.strftime('%d-%m-%Y %H:%M %A IST')} Scan:DAY_SWING Chats:{CHAT_IDS}")
+    print(f"V20.6 Start {now_ist.strftime('%d-%m-%Y %H:%M %A IST')} Scan:DAY_SWING Chats:{CHAT_IDS}")
     try:
+        # V20.6: Preload Instrument Master before any Upstox call
+        load_instrument_map()
         paper_updates = []
         try:
             paper_updates = check_paper_trades()
@@ -861,13 +1021,15 @@ def main():
         except Exception as e:
             print(f"Paper check skip {e}")
         market = MarketAgent().run()
+        print(f"Upstox Stats after Market: Success={UPSTOX_SUCCESS_COUNT} Fail={UPSTOX_FAIL_COUNT}")
         data_dict = DataAgent().run(NIFTY500)
+        print(f"Upstox Stats after Data: Success={UPSTOX_SUCCESS_COUNT} Fail={UPSTOX_FAIL_COUNT}")
         with ThreadPoolExecutor(max_workers=3) as ex:
             f_tb = ex.submit(TrueBalaAgent().run, data_dict, market)
             f_weekly = ex.submit(WeeklyAgent().run, list(data_dict.keys()))
             tb_list = f_tb.result()
             bala_list = f_weekly.result()
-        print("V20.5 Bala AVWP check Top 30 - With Strong Trend + Fresh Cross...")
+        print("V20.6 Bala AVWP check Top 30 - With Strong Trend + Fresh Cross...")
         for r in tb_list[:30]:
             try:
                 df_d = data_dict.get(r["symbol"])
@@ -908,12 +1070,12 @@ def main():
                 except Exception as e:
                     print(f"Paper record skip {r.get('symbol')} {e}")
         MessengerAgent().run(market, final_list, bala_list, paper_updates=paper_updates)
-        print("V20.5 All Agents Done")
+        print(f"V20.6 All Agents Done | Upstox Final: Success={UPSTOX_SUCCESS_COUNT} Fail={UPSTOX_FAIL_COUNT}")
     except Exception as e:
-        print(f"V20.5 CRASH {e}")
+        print(f"V20.6 CRASH {e}")
         traceback.print_exc()
         try:
-            send_telegram(f"MASTER V20.5 CRASHED but handled: {e} Time: {now_ist}")
+            send_telegram(f"MASTER V20.6 CRASHED but handled: {e} Time: {now_ist}")
         except Exception:
             pass
 
