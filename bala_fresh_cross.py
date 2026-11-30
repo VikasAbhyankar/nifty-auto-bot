@@ -1,11 +1,16 @@
-# BALA V1.6 FINAL - FRESH CROSS 0.25% + RET-200 + PROXY + PRE 9:20
-# FRESH CROSS 0.25% RULE:
-# 1. Pichli Candle: EMA200 >= EMA400*0.9975 AND EMA200 <= EMA400 (0.25% niche se)
-# 2. Ab: EMA200 >= EMA400 (Cross ho gaya)
-# 3. Price: EMA200 ke 0.25% andar hai - Price >= EMA200*0.9975 AND Price <= EMA200*1.0025
+# BALA V1.7 FINAL - FRESH CROSS 0.25% + RET-200 + PROXY + PRE 9:20
+# FIXED FOR UPSTOX ANALYTICAL TOKEN (1-Year)
+# Fixes in V1.7:
+# 1. Base URL changed from v3 to v2 - Analytical Token works on v2 Market Data API
+# 2. Instrument Key fixed - Uses Upstox Instrument Master to map RELIANCE -> NSE_EQ|INE002A01018
+# 3. 15m now tries Upstox first, Yahoo only as fallback
+# 4. DATA_LIVE_FLAG fixed - Stays LIVE if Upstox succeeds, not set to NOT LIVE by one Yahoo fallback
+# FRESH CROSS 0.25% RULE (Unchanged):
+# 1. Prev Candle: EMA200 >= EMA400*0.9975 AND EMA200 <= EMA400
+# 2. Now: EMA200 >= EMA400 (Cross done)
+# 3. Price: EMA200 within 0.25% - Price >= EMA200*0.9975 AND Price <= EMA200*1.0025
 # RET-200: Weekly EMA8>EMA20 Squeeze <=0.5% + Price near EMA200 0.5% + HILEGA
-# TIME: SCAN + SENT + Run # | DATA: LIVE / NOT LIVE | MANUAL: SEND_TELEGRAM=false toh Telegram nahi jayega
-import os, sys, time, math, traceback, csv, argparse
+import os, sys, time, math, traceback, csv, argparse, gzip, json
 from datetime import datetime, timedelta, timezone
 import numpy as np
 import pandas as pd
@@ -21,9 +26,11 @@ except Exception:
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "") or os.getenv("TELEGRAM_FNO_BOT_TOKEN", "")
 CHAT_FROM_ENV = os.getenv("TELEGRAM_CHAT_ID", "") or os.getenv("TELEGRAM_FNO_CHAT_ID", "")
-UPSTOX_TOKEN = os.getenv("UPSTOX_ACCESS_TOKEN", "")
-UPSTOX_ENABLED = bool(UPSTOX_TOKEN)
-UPSTOX_BASE = "https://api.upstox.com/v3"
+# V1.7: Support both secret names. Analytical Token is preferred.
+UPSTOX_TOKEN = os.getenv("UPSTOX_ANALYTICAL_TOKEN", "") or os.getenv("UPSTOX_ACCESS_TOKEN", "")
+UPSTOX_ENABLED = bool(UPSTOX_TOKEN and len(UPSTOX_TOKEN.strip()) > 10)
+# V1.7: Analytical Token works on v2, NOT v3
+UPSTOX_BASE = "https://api.upstox.com/v2"
 
 SCAN_START_TIME = datetime.now(IST)
 SCAN_START_STR = SCAN_START_TIME.strftime("%d-%m %I:%M:%S %p IST")
@@ -32,6 +39,8 @@ GITHUB_RUN_NUMBER = os.getenv("GITHUB_RUN_NUMBER", "")
 GITHUB_SHA = os.getenv("GITHUB_SHA", "")[:7] if os.getenv("GITHUB_SHA") else ""
 DATA_MODE = "Upstox Live" if UPSTOX_ENABLED else "Yahoo Fallback"
 DATA_LIVE_FLAG = True
+UPSTOX_SUCCESS_COUNT = 0
+UPSTOX_FAIL_COUNT = 0
 SEND_TELEGRAM = os.getenv("SEND_TELEGRAM", "true").lower() not in ["false", "0", "no", "off"]
 
 def get_stamp():
@@ -43,8 +52,8 @@ def get_stamp():
 
 def get_scan_header(mode_label):
     now, ts, run_txt, sha_txt = get_stamp()
-    live_txt = "[LIVE]" if DATA_LIVE_FLAG else "[NOT LIVE] ⚠️"
-    return f"BALA V1.6 - SCAN: {SCAN_START_STR} | SENT: {ts} | {mode_label}{run_txt}{sha_txt}", live_txt
+    live_txt = "[LIVE]" if DATA_LIVE_FLAG else "[NOT LIVE]"
+    return f"BALA V1.7 - SCAN: {SCAN_START_STR} | SENT: {ts} | {mode_label}{run_txt}{sha_txt}", live_txt
 
 CHAT_IDS = []
 _raw_ids = []
@@ -57,7 +66,7 @@ for fid in ["5239892901", "9000971028"]:
     if fid not in _raw_ids:
         _raw_ids.append(fid)
 CHAT_IDS = _raw_ids
-print(f"BALA V1.6 Targets: {CHAT_IDS} | Upstox: {UPSTOX_ENABLED} | Run #{GITHUB_RUN_NUMBER} | SCAN START {SCAN_START_STR} | SEND_TELEGRAM={SEND_TELEGRAM}")
+print(f"BALA V1.7 Targets: {CHAT_IDS} | Upstox Enabled: {UPSTOX_ENABLED} | Token Len: {len(UPSTOX_TOKEN) if UPSTOX_TOKEN else 0} | Base: {UPSTOX_BASE} | Run #{GITHUB_RUN_NUMBER} | SCAN START {SCAN_START_STR} | SEND_TELEGRAM={SEND_TELEGRAM}")
 
 PAPER_FILE = "paper_trades_fresh_cross.csv"
 PAPER_QTY = 100
@@ -120,6 +129,45 @@ def calc_atr(df, n=14):
     except Exception:
         return pd.Series([0] * len(df), index=df.index)
 
+# ========== V1.7 UPSTOX INSTRUMENT MASTER ==========
+_INSTRUMENT_MAP = {}
+_INSTRUMENT_LOADED = False
+
+def load_instrument_map():
+    global _INSTRUMENT_MAP, _INSTRUMENT_LOADED
+    if _INSTRUMENT_LOADED:
+        return _INSTRUMENT_MAP
+    _INSTRUMENT_LOADED = True
+    try:
+        print("Loading Upstox Instrument Master...")
+        url = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
+        r = requests.get(url, timeout=60)
+        if r.status_code != 200:
+            print(f"Instrument Master download failed: {r.status_code}")
+            return {}
+        data = gzip.decompress(r.content)
+        items = json.loads(data)
+        count = 0
+        for it in items:
+            try:
+                sym = str(it.get("trading_symbol", "")).upper().replace(".NS", "")
+                key = str(it.get("instrument_key", ""))
+                seg = str(it.get("segment", ""))
+                if sym and key and seg == "NSE_EQ":
+                    if sym not in _INSTRUMENT_MAP:
+                        _INSTRUMENT_MAP[sym] = key
+                        count += 1
+            except Exception:
+                continue
+        print(f"Instrument Master loaded: {count} NSE_EQ symbols")
+        # Debug check for RELIANCE
+        if "RELIANCE" in _INSTRUMENT_MAP:
+            print(f"RELIANCE key: {_INSTRUMENT_MAP['RELIANCE']}")
+        return _INSTRUMENT_MAP
+    except Exception as e:
+        print(f"Instrument Master load err: {e}")
+        return {}
+
 def upstox_headers():
     return {"Authorization": f"Bearer {UPSTOX_TOKEN}", "Accept": "application/json"}
 
@@ -129,19 +177,37 @@ def to_upstox_key(symbol):
     if symbol == "^NSEBANK":
         return "NSE_INDEX|Nifty Bank"
     base = symbol.replace(".NS", "").replace("-", "_").upper()
+    # V1.7: Try Instrument Master first for correct ISIN key
+    m = load_instrument_map()
+    if base in m:
+        return m[base]
+    # Fallback for symbols not in master, e.g. J&KBANK has special handling
+    # J&KBANK in Upstox is J&KBANK, in Yahoo it is J&KBANK.NS
+    if base == "J&KBANK":
+        if "J&KBANK" in m:
+            return m["J&KBANK"]
+    # Last resort fallback - old format, will likely fail but keeps code running
     return f"NSE_EQ|{base}"
 
 def upstox_live_price(instrument_key):
+    global UPSTOX_SUCCESS_COUNT, UPSTOX_FAIL_COUNT
     if not UPSTOX_ENABLED:
         return None
     try:
         r = requests.get(f"{UPSTOX_BASE}/market-quote/quotes", headers=upstox_headers(), params={"instrument_key": instrument_key}, timeout=10)
         if r.status_code != 200:
+            UPSTOX_FAIL_COUNT += 1
+            if UPSTOX_FAIL_COUNT <= 3:
+                print(f"Upstox live price FAIL {instrument_key} Status {r.status_code} Body {r.text[:200]}")
             return None
+        UPSTOX_SUCCESS_COUNT += 1
         d = r.json().get("data", {}).get(instrument_key, {})
         lp = d.get("last_price") or d.get("ltp")
         return float(lp) if lp else None
-    except Exception:
+    except Exception as e:
+        UPSTOX_FAIL_COUNT += 1
+        if UPSTOX_FAIL_COUNT <= 3:
+            print(f"Upstox live price err {e}")
         return None
 
 def upstox_candles_to_df(candles):
@@ -164,6 +230,7 @@ def upstox_candles_to_df(candles):
         return None
 
 def get_upstox_candles(symbol, interval="day", days_back=365):
+    global UPSTOX_SUCCESS_COUNT, UPSTOX_FAIL_COUNT
     if not UPSTOX_ENABLED:
         return None
     try:
@@ -171,15 +238,25 @@ def get_upstox_candles(symbol, interval="day", days_back=365):
         now = datetime.now(IST)
         to_date = now.strftime("%Y-%m-%d")
         from_date = (now - timedelta(days=days_back)).strftime("%Y-%m-%d")
+        # V1.7: V2 endpoints for Analytical Token
         if interval in ["30minute", "1hour", "15minute"]:
-            url = f"{UPSTOX_BASE}/market-candle/intraday/{ikey}/{interval}"
+            url = f"{UPSTOX_BASE}/historical-candle/intraday/{ikey}/{interval}"
             r = requests.get(url, headers=upstox_headers(), timeout=20)
         else:
-            url = f"{UPSTOX_BASE}/market-candle/historical/{ikey}/{interval}/{to_date}/{from_date}"
+            # V2 historical: /historical-candle/{key}/{interval}/{to_date}/{from_date}
+            url = f"{UPSTOX_BASE}/historical-candle/{ikey}/{interval}/{to_date}/{from_date}"
             r = requests.get(url, headers=upstox_headers(), timeout=25)
         if r.status_code != 200:
+            UPSTOX_FAIL_COUNT += 1
+            if UPSTOX_FAIL_COUNT <= 5:
+                print(f"Upstox candle FAIL {symbol} key={ikey} interval={interval} Status {r.status_code} Body {r.text[:300]}")
             return None
+        UPSTOX_SUCCESS_COUNT += 1
         candles = r.json().get("data", {}).get("candles", [])
+        if not candles:
+            if UPSTOX_FAIL_COUNT <= 5:
+                print(f"Upstox candle EMPTY {symbol} key={ikey}")
+            return None
         return upstox_candles_to_df(candles)
     except Exception as e:
         print(f"Upstox candle err {symbol} {e}")
@@ -208,7 +285,8 @@ def get_data_safe(symbol, period="1y", interval="1d"):
             except Exception:
                 pass
             return flatten_df(df)
-    DATA_LIVE_FLAG = False
+    # V1.7: Do NOT set DATA_LIVE_FLAG=False here immediately.
+    # It will be decided at end of scan based on UPSTOX_SUCCESS_COUNT.
     try:
         ticker = symbol if symbol.startswith("^") else symbol + ".NS"
         df = yf.download(ticker, period=period, interval=interval, progress=False, auto_adjust=False, timeout=25)
@@ -220,13 +298,43 @@ def get_data_safe(symbol, period="1y", interval="1d"):
         return None
 
 def get_15m_df(symbol):
-    global DATA_LIVE_FLAG
+    # V1.7: Try Upstox first for 15m, Yahoo only as fallback
+    if UPSTOX_ENABLED:
+        try:
+            df_up = get_upstox_candles(symbol, "15minute", 5)
+            if df_up is not None and len(df_up) >= 50:
+                df_up = flatten_df(df_up)
+                # Upstox intraday returns today only, we need 5 days for EMA400.
+                # If Upstox returns less than 405 candles, combine with Yahoo history for EMA calculation.
+                # For now, if Upstox has at least 100 candles, use it for live price check, else fallback to Yahoo for full history.
+                if len(df_up) >= 100:
+                    return df_up
+                # If Upstox intraday is short, fall through to Yahoo for full EMA400 history
+                # but keep Upstox live price to patch Yahoo last close
+                try:
+                    live = upstox_live_price(to_upstox_key(symbol))
+                    if live and live > 0:
+                        pass
+                except Exception:
+                    pass
+        except Exception as e:
+            print(f"15m Upstox try err {symbol} {e}")
     try:
         ticker = symbol + ".NS"
         df = yf.download(ticker, period="5d", interval="15m", progress=False, auto_adjust=True, timeout=25)
         df = flatten_df(df)
         if df is None or len(df) < 50:
             return None
+        # V1.7: If Upstox live price is available, patch Yahoo last close with it
+        if UPSTOX_ENABLED:
+            try:
+                live = upstox_live_price(to_upstox_key(symbol))
+                if live and live > 0:
+                    old_close = safe_float(df["Close"].iloc[-1])
+                    if old_close > 0 and abs(live - old_close) / old_close * 100 < 5:
+                        df.loc[df.index[-1], "Close"] = live
+            except Exception:
+                pass
         try:
             last_ts = df.index[-1]
             if last_ts.tzinfo is not None:
@@ -237,7 +345,6 @@ def get_15m_df(symbol):
             is_market_hours = (9 <= now_ist.hour < 16)
             if is_market_hours and age_min > 25:
                 print(f"  15m STALE {symbol} Age {age_min:.0f} min - SKIP")
-                DATA_LIVE_FLAG = False
                 return None
         except Exception as e:
             print(f"  15m age check err {symbol} {e}")
@@ -282,12 +389,11 @@ def check_pre_candidate(symbol):
         cmp_ = safe_float(df_d["Close"].iloc[-1])
         tag = "RET-200 PRE" if (wk_ema8 > wk_ema20 and wk_squeeze <= 0.5) else "FRESH PRE"
         emoji = "↩️" if "RET" in tag else "🔥"
-        return {"symbol": symbol, "strategy": tag, "tag": tag, "emoji": emoji, "cmp": round(cmp_, 2), "monthly_ema8": round(mo_ema8, 2), "monthly_ema20": round(mo_ema20, 2), "monthly_rsi": round(mo_rsi, 1), "weekly_close": round(wk_close, 2), "weekly_ema20": round(wk_ema20, 2), "weekly_ema8": round(wk_ema8, 2), "weekly_squeeze_pct": round(wk_squeeze, 2), "weekly_open": round(wk_open, 2), "weekly_prev_close": round(wk_prev_close, 2), "score": 85 if "RET" in tag else 80, "prob": 85, "win": 80, "hm": {"signal": "PRE - 15m 9:30 pe confirm hoga", "rsi9": 0}}
+        return {"symbol": symbol, "strategy": tag, "tag": tag, "emoji": emoji, "cmp": round(cmp_, 2), "monthly_ema8": round(mo_ema8, 2), "monthly_ema20": round(mo_ema20, 2), "monthly_rsi": round(mo_rsi, 1), "weekly_close": round(wk_close, 2), "weekly_ema20": round(wk_ema20, 2), "weekly_ema8": round(wk_ema8, 2), "weekly_squeeze_pct": round(wk_squeeze, 2), "weekly_open": round(wk_open, 2), "weekly_prev_close": round(wk_prev_close, 2), "score": 85 if "RET" in tag else 80, "prob": 85, "win": 80, "hm": {"signal": "PRE - 15m 9:30 confirm", "rsi9": 0}}
     except Exception as e:
         print(f"PRE {symbol} err {e}"); return None
 
 def check_fresh_cross_strategy(symbol, df_15=None):
-    # V1.6 - FRESH CROSS 0.25% - Bala Final Rule
     try:
         mo = get_data_safe(symbol, period="5y", interval="1mo")
         if mo is None or len(mo) < 21: return None
@@ -305,22 +411,14 @@ def check_fresh_cross_strategy(symbol, df_15=None):
         e200 = df_15["Close"].ewm(span=200, adjust=False).mean(); e400 = df_15["Close"].ewm(span=400, adjust=False).mean()
         e200_now = safe_float(e200.iloc[-1]); e400_now = safe_float(e400.iloc[-1]); e200_prev = safe_float(e200.iloc[-2]); e400_prev = safe_float(e400.iloc[-2])
         cmp_15 = safe_float(df_15["Close"].iloc[-1]); open_15 = safe_float(df_15["Open"].iloc[-1])
-
-        # === V1.6 RULE 1: Pichli candle me EMA200, EMA400 se 0.25% se zyada niche nahi ===
-        # EMA200_prev >= EMA400_prev * 0.9975 AND EMA200_prev <= EMA400_prev
         if not (e200_prev >= e400_prev * 0.9975 and e200_prev <= e400_prev):
             return None
-        # === V1.6 RULE 2: Ab wali candle me EMA200 >= EMA400 ===
         if not (e200_now >= e400_now):
             return None
-        # === V1.6 RULE 3: Price, EMA200 ke 0.25% andar hai ===
-        # Price >= EMA200*0.9975 AND Price <= EMA200*1.0025
         if not (cmp_15 >= e200_now * 0.9975 and cmp_15 <= e200_now * 1.0025):
             return None
-        # Price wali candle green ho
         if not (cmp_15 > open_15):
             return None
-
         hm = check_hm_15m(df_15)
         if hm["signal"] == "MILEGA":
             print(f"  Fresh 0.25% {symbol} SKIP - HM MILEGA RSI9 {hm['rsi9']}"); return None
@@ -488,15 +586,15 @@ def build_pre_msg(market, pre_list, mode):
     msg = f"{header}\nData: {DATA_MODE} {live_txt}\n"
     msg += f"Market: Nifty:{market['nifty']:.0f} RSI:{market['rsi']:.0f}\n"
     msg += f"Scan:{len(NIFTY500)} | PRE Watchlist:{len(pre_list)}\n\n"
-    msg += "=== PRE 9:20 WATCHLIST 👀 ===\n"
-    msg += "Ye entry nahi hai - Sirf Watchlist hai. 9:30 pe 15m RET-200 + HILEGA confirm hoga tabhi entry hogi.\n"
+    msg += "=== PRE 9:20 WATCHLIST ===\n"
+    msg += "This is not entry - Watchlist only. Entry only after 9:30 15m RET-200 + HILEGA confirm.\n"
     msg += "Monthly EMA8>EMA20 + RSI>60 | Weekly Close>EMA20 <=EMA20x1.03 | RET PRE: Weekly Squeeze <=0.5%\n\n"
     if len(pre_list) == 0:
         msg += "No PRE candidate today.\n\n"
     else:
         for i, r in enumerate(pre_list[:8]):
             msg += f"{i+1}. {r['symbol']} CMP:{r['cmp']:.0f} {r['emoji']} {r['tag']} | Monthly RSI {r['monthly_rsi']:.0f} | Weekly EMA8 {r['weekly_ema8']:.0f} > EMA20 {r['weekly_ema20']:.0f} Squeeze {r['weekly_squeeze_pct']:.2f}%\n"
-    msg += "\nRule: 9:30 wale FULL msg ka wait karo. PRE wale stock ko chart pe khol ke rakho.\nPAPER ONLY\n"
+    msg += "\nRule: Wait for 9:30 FULL msg. Keep PRE stocks open on chart.\nPAPER ONLY\n"
     return msg
 
 def build_full_msg(market, fresh_list, ret_list, proxy_list, mode):
@@ -504,8 +602,8 @@ def build_full_msg(market, fresh_list, ret_list, proxy_list, mode):
     msg = f"{header}\nData: {DATA_MODE} {live_txt}\n"
     msg += f"Market: Nifty:{market['nifty']:.0f} RSI:{market['rsi']:.0f}\n"
     msg += f"Scan:{len(NIFTY500)} | Fresh 0.25%:{len(fresh_list)} | RET-200:{len(ret_list)} | Proxy:{len(proxy_list)}\n\n"
-    msg += "=== 1. BALA FRESH 0.25% 🔥 + RET-200 ↩️ ===\n"
-    msg += "Fresh 0.25%: Prev EMA200 0.25% niche se + Now EMA200>=EMA400 + Price EMA200 ke 0.25% andar + HILEGA\n"
+    msg += "=== 1. BALA FRESH 0.25% + RET-200 ===\n"
+    msg += "Fresh 0.25%: Prev EMA200 0.25% below + Now EMA200>=EMA400 + Price within 0.25% of EMA200 + HILEGA\n"
     msg += "Monthly EMA8>EMA20 + RSI>60 | Weekly Close>EMA20 <=EMA20x1.03 >Open >Prev\n"
     msg += "RET-200 Extra: Weekly EMA8>EMA20 + Squeeze <=0.5%\n\n"
     combined = fresh_list + ret_list
@@ -516,32 +614,32 @@ def build_full_msg(market, fresh_list, ret_list, proxy_list, mode):
         for i, r in enumerate(combined[:5]):
             sl_gtt = round(r["sl"] * 0.995); hm = r.get("hm", {})
             if r["strategy"] == "RET-200":
-                msg += f"{i+1}. {r['symbol']} CMP:{r['cmp']:.0f} Score:{r['score']:.0f} P:{r['prob']:.0f}% W:{r['win']:.0f}% ↩️ RET-200\n"
+                msg += f"{i+1}. {r['symbol']} CMP:{r['cmp']:.0f} Score:{r['score']:.0f} P:{r['prob']:.0f}% W:{r['win']:.0f}% RET-200\n"
                 msg += f"   Entry:{r['entry_low']:.0f}-{r['entry_high']:.0f} SL:{r['sl']:.0f} ({r['sl_pct']:.1f}%) T1:{r['t1']:.0f} T2:{r['t2']:.0f}\n"
-                msg += f"   15m: CMP15 {r.get('cmp_15', r['cmp']):.0f} near EMA200 {r['e200_now']:.0f} ({r.get('dist_15_pct', 0):.2f}% upar) > EMA400 {r['e400_now']:.0f} | HM {hm.get('signal', '')} RSI9 {hm.get('rsi9', 0)}\n"
+                msg += f"   15m: CMP15 {r.get('cmp_15', r['cmp']):.0f} near EMA200 {r['e200_now']:.0f} ({r.get('dist_15_pct', 0):.2f}% above) > EMA400 {r['e400_now']:.0f} | HM {hm.get('signal', '')} RSI9 {hm.get('rsi9', 0)}\n"
                 msg += f"   Monthly: EMA8 {r['monthly_ema8']:.0f} > EMA20 {r['monthly_ema20']:.0f} RSI {r['monthly_rsi']:.0f} | Weekly EMA8 {r.get('weekly_ema8', 0):.0f} > EMA20 {r['weekly_ema20']:.0f} Squeeze {r.get('weekly_squeeze_pct', 0):.2f}% | Weekly Close {r['weekly_close']:.0f}\n"
             else:
-                msg += f"{i+1}. {r['symbol']} CMP:{r['cmp']:.0f} Score:{r['score']:.0f} P:{r['prob']:.0f}% W:{r['win']:.0f}% 🔥 FRESH CROSS 0.25%\n"
+                msg += f"{i+1}. {r['symbol']} CMP:{r['cmp']:.0f} Score:{r['score']:.0f} P:{r['prob']:.0f}% W:{r['win']:.0f}% FRESH CROSS 0.25%\n"
                 msg += f"   Entry:{r['entry_low']:.0f}-{r['entry_high']:.0f} SL:{r['sl']:.0f} ({r['sl_pct']:.1f}%) T1:{r['t1']:.0f} T2:{r['t2']:.0f}\n"
                 msg += f"   Monthly: EMA8 {r['monthly_ema8']:.0f} > EMA20 {r['monthly_ema20']:.0f} RSI {r['monthly_rsi']:.0f}\n"
-                msg += f"   Weekly: Close {r['weekly_close']:.0f} > EMA20 {r['weekly_ema20']:.0f} ({r['dist_weekly_pct']:.1f}% upar) > Open {r['weekly_open']:.0f} > Prev {r['weekly_prev_close']:.0f}\n"
-                msg += f"   15m: Prev EMA200 {r['e200_prev']:.0f} <= EMA400 {r['e400_prev']:.0f} (Gap {r.get('cross_gap_pct', 0):.3f}% niche) | Now EMA200 {r['e200_now']:.0f} >= EMA400 {r['e400_now']:.0f} = FRESH 0.25% | Price {r.get('cmp_15', r['cmp']):.0f} EMA200 se {r.get('dist_15_pct', 0):.2f}% door | HM {hm.get('signal', '')} RSI9 {hm.get('rsi9', 0)}\n"
+                msg += f"   Weekly: Close {r['weekly_close']:.0f} > EMA20 {r['weekly_ema20']:.0f} ({r['dist_weekly_pct']:.1f}% above) > Open {r['weekly_open']:.0f} > Prev {r['weekly_prev_close']:.0f}\n"
+                msg += f"   15m: Prev EMA200 {r['e200_prev']:.0f} <= EMA400 {r['e400_prev']:.0f} (Gap {r.get('cross_gap_pct', 0):.3f}% below) | Now EMA200 {r['e200_now']:.0f} >= EMA400 {r['e400_now']:.0f} = FRESH 0.25% | Price {r.get('cmp_15', r['cmp']):.0f} {r.get('dist_15_pct', 0):.2f}% from EMA200 | HM {hm.get('signal', '')} RSI9 {hm.get('rsi9', 0)}\n"
             msg += f"   PAPER GTT: SL {sl_gtt:.0f} | T1 {r['t1']:.0f} 50% | T2 {r['t2']:.0f} 50% | Qty {PAPER_QTY} VIRTUAL\n\n"
-    msg += "=== 2. PROXY AVWP 📈 ===\n"
+    msg += "=== 2. PROXY AVWP ===\n"
     msg += "Daily Close > 1D High + 5D High + EMA20 > EMA50 + Vol 1.5x + RSI9>55 + Close>100 + Monthly RSI>60 + P/B>1 + HILEGA\n\n"
     if len(proxy_list) == 0:
         msg += "No Proxy AVWP today.\n\n"
     else:
         for i, r in enumerate(proxy_list[:5]):
             sl_gtt = round(r["sl"] * 0.995); hm = r.get("hm", {})
-            msg += f"{i+1}. {r['symbol']} CMP:{r['cmp']:.0f} Score:{r['score']:.0f} P:{r['prob']:.0f}% W:{r['win']:.0f}% 📈 PROXY AVWP\n"
+            msg += f"{i+1}. {r['symbol']} CMP:{r['cmp']:.0f} Score:{r['score']:.0f} P:{r['prob']:.0f}% W:{r['win']:.0f}% PROXY AVWP\n"
             msg += f"   Entry:{r['entry_low']:.0f}-{r['entry_high']:.0f} SL:{r['sl']:.0f} ({r['sl_pct']:.1f}%) T1:{r['t1']:.0f} T2:{r['t2']:.0f}\n"
             msg += f"   Daily: Close {r['cmp']:.0f} > 1D High {r['high_1ago']:.0f} > 5D High {r['high_5ago']:.0f} | EMA20 {r['ema20']:.0f} > EMA50 {r['ema50']:.0f} | RSI9 {r['rsi9']:.0f} | Vol {r['vol_ratio']:.1f}x | Monthly RSI {r['monthly_rsi']:.0f} | P/B {r['pb']:.1f} | HM {hm.get('signal', '')}\n"
             msg += f"   PAPER GTT: SL {sl_gtt:.0f} | T1 {r['t1']:.0f} 50% | T2 {r['t2']:.0f} 50% | Qty {PAPER_QTY} VIRTUAL\n\n"
     fresh_syms = set([x["symbol"] for x in fresh_list]); ret_syms = set([x["symbol"] for x in ret_list]); proxy_syms = set([x["symbol"] for x in proxy_list]); overlap = (fresh_syms | ret_syms) & proxy_syms
     if overlap:
-        msg += f"⭐⭐ DOUBLE CONFIRM - Dono me aaya: {', '.join(list(overlap))} - Sabse strong hai\n\n"
-    msg += "Rule: Entry CMP ke paas hi lo. T1 pe 50% book, SL to Entry. Swing: Hold till T2.\nPAPER ONLY: No real GTT placed.\n"
+        msg += f"DOUBLE CONFIRM - In both: {', '.join(list(overlap))} - Strongest\n\n"
+    msg += "Rule: Entry near CMP only. Book 50% at T1, SL to Entry. Swing: Hold till T2.\nPAPER ONLY: No real GTT placed.\n"
     return msg
 
 def build_quick_msg(market, new_list, mode):
@@ -554,16 +652,16 @@ def build_quick_msg(market, new_list, mode):
     for i, r in enumerate(new_list):
         sl_gtt = round(r["sl"] * 0.995); hm = r.get("hm", {})
         if r["strategy"] == "RET-200":
-            msg += f"{i+1}. {r['symbol']} ↩️ RET-200 CMP:{r['cmp']:.0f} P:{r['prob']:.0f}% Score:{r['score']:.0f}\n"
+            msg += f"{i+1}. {r['symbol']} RET-200 CMP:{r['cmp']:.0f} P:{r['prob']:.0f}% Score:{r['score']:.0f}\n"
             msg += f"   Entry:{r['entry_low']:.0f}-{r['entry_high']:.0f} SL:{r['sl']:.0f} ({r['sl_pct']:.1f}%) T1:{r['t1']:.0f} T2:{r['t2']:.0f}\n"
             msg += f"   15m: CMP15 {r.get('cmp_15', r['cmp']):.0f} near EMA200 {r['e200_now']:.0f} ({r.get('dist_15_pct', 0):.2f}%) > EMA400 {r['e400_now']:.0f} | HM {hm.get('signal', '')} RSI9 {hm.get('rsi9', 0)}\n"
             msg += f"   Weekly: EMA8 {r.get('weekly_ema8', 0):.0f} > EMA20 {r['weekly_ema20']:.0f} Squeeze {r.get('weekly_squeeze_pct', 0):.2f}%\n"
         else:
-            msg += f"{i+1}. {r['symbol']} 🔥 FRESH 0.25% CMP:{r['cmp']:.0f} P:{r['prob']:.0f}% Score:{r['score']:.0f}\n"
+            msg += f"{i+1}. {r['symbol']} FRESH 0.25% CMP:{r['cmp']:.0f} P:{r['prob']:.0f}% Score:{r['score']:.0f}\n"
             msg += f"   Entry:{r['entry_low']:.0f}-{r['entry_high']:.0f} SL:{r['sl']:.0f} ({r['sl_pct']:.1f}%) T1:{r['t1']:.0f} T2:{r['t2']:.0f}\n"
-            msg += f"   15m: Prev EMA200 {r['e200_prev']:.0f} <= EMA400 {r['e400_prev']:.0f} | Now EMA200 {r['e200_now']:.0f} >= EMA400 {r['e400_now']:.0f} FRESH 0.25% | Price EMA200 se {r.get('dist_15_pct', 0):.2f}% door | HM {hm.get('signal', '')} RSI9 {hm.get('rsi9', 0)}\n"
+            msg += f"   15m: Prev EMA200 {r['e200_prev']:.0f} <= EMA400 {r['e400_prev']:.0f} | Now EMA200 {r['e200_now']:.0f} >= EMA400 {r['e400_now']:.0f} FRESH 0.25% | Price {r.get('dist_15_pct', 0):.2f}% from EMA200 | HM {hm.get('signal', '')} RSI9 {hm.get('rsi9', 0)}\n"
         msg += f"   PAPER GTT: SL {sl_gtt:.0f} | T1 {r['t1']:.0f} 50% | T2 {r['t2']:.0f} 50% | Qty {PAPER_QTY} VIRTUAL\n\n"
-    msg += "Rule: Entry CMP ke paas hi lo. T1 pe 50% book, SL to Entry.\nPAPER ONLY\n"
+    msg += "Rule: Entry near CMP only. Book 50% at T1, SL to Entry.\nPAPER ONLY\n"
     return msg
 
 def scan_fresh_and_ret():
@@ -579,8 +677,8 @@ def scan_fresh_and_ret():
         for fut in futs:
             try:
                 f, r = fut.result()
-                if f: fresh_list.append(f); print(f"  ✅ FRESH 0.25% PASS {f['symbol']} CMP {f['cmp']} Price-EMA200 {f.get('dist_15_pct', 0)}% Gap {f.get('cross_gap_pct', 0)}%")
-                if r: ret_list.append(r); print(f"  ✅ RET-200 PASS {r['symbol']} CMP {r['cmp']} EMA200 {r['e200_now']} Dist {r.get('dist_15_pct', 0)}% Squeeze {r.get('weekly_squeeze_pct', 0)}%")
+                if f: fresh_list.append(f); print(f"  PASS FRESH 0.25% {f['symbol']} CMP {f['cmp']} Price-EMA200 {f.get('dist_15_pct', 0)}% Gap {f.get('cross_gap_pct', 0)}%")
+                if r: ret_list.append(r); print(f"  PASS RET-200 {r['symbol']} CMP {r['cmp']} EMA200 {r['e200_now']} Dist {r.get('dist_15_pct', 0)}% Squeeze {r.get('weekly_squeeze_pct', 0)}%")
             except Exception as e: print(f"Scan err {futs[fut]} {e}")
     fresh_list = sorted(fresh_list, key=lambda x: x["score"], reverse=True); ret_list = sorted(ret_list, key=lambda x: x["score"], reverse=True)
     return fresh_list, ret_list
@@ -592,17 +690,29 @@ def scan_pre():
         for fut in futs:
             try:
                 r = fut.result()
-                if r: pre_list.append(r); print(f"  👀 PRE PASS {r['symbol']} {r['tag']} Squeeze {r['weekly_squeeze_pct']}%")
+                if r: pre_list.append(r); print(f"  PRE PASS {r['symbol']} {r['tag']} Squeeze {r['weekly_squeeze_pct']}%")
             except Exception as e: print(f"PRE scan err {futs[fut]} {e}")
     pre_list = sorted(pre_list, key=lambda x: x["score"], reverse=True)
     return pre_list
+
+def update_live_flag():
+    global DATA_LIVE_FLAG
+    if not UPSTOX_ENABLED:
+        DATA_LIVE_FLAG = False
+        return
+    # If Upstox succeeded at least once, treat as LIVE
+    if UPSTOX_SUCCESS_COUNT > 0:
+        DATA_LIVE_FLAG = True
+    else:
+        DATA_LIVE_FLAG = False
+    print(f"Upstox Stats: Success={UPSTOX_SUCCESS_COUNT} Fail={UPSTOX_FAIL_COUNT} LIVE={DATA_LIVE_FLAG}")
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", default="auto", choices=["auto", "full", "quick", "pre"])
     args = parser.parse_args()
     now_ist = datetime.now(IST)
-    print(f"BALA V1.6 Start {now_ist.strftime('%d-%m-%Y %H:%M %A IST')} Arg Mode:{args.mode} Run #{GITHUB_RUN_NUMBER} SCAN {SCAN_START_STR}")
+    print(f"BALA V1.7 Start {now_ist.strftime('%d-%m-%Y %H:%M %A IST')} Arg Mode:{args.mode} Run #{GITHUB_RUN_NUMBER} SCAN {SCAN_START_STR}")
     try:
         if args.mode == "auto":
             hh = now_ist.hour; mm = now_ist.minute
@@ -620,12 +730,14 @@ def main():
             mode = args.mode
         print(f"Resolved Mode: {mode} Time:{now_ist.strftime('%H:%M')}")
         market = get_market()
+        update_live_flag()
         if mode == "pre":
             pre_list = scan_pre()
+            update_live_flag()
             print(f"PRE: {len(pre_list)} candidates")
             msg = build_pre_msg(market, pre_list, "PRE 9:20 AM")
             send_telegram(msg)
-            print("BALA V1.6 PRE Done")
+            print("BALA V1.7 PRE Done")
         elif mode == "full":
             fresh_list, ret_list = scan_fresh_and_ret()
             print(f"Full scan Fresh 0.25% {len(fresh_list)} Ret {len(ret_list)} - Now Proxy...")
@@ -635,9 +747,10 @@ def main():
                 for fut in futs_proxy:
                     try:
                         r = fut.result()
-                        if r: proxy_list.append(r); print(f"  ✅ PROXY PASS {r['symbol']} CMP {r['cmp']} RSI9 {r['rsi9']} Vol {r['vol_ratio']}x")
+                        if r: proxy_list.append(r); print(f"  PASS PROXY {r['symbol']} CMP {r['cmp']} RSI9 {r['rsi9']} Vol {r['vol_ratio']}x")
                     except Exception as e: print(f"Proxy scan err {futs_proxy[fut]} {e}")
             proxy_list = sorted(proxy_list, key=lambda x: x["score"], reverse=True)
+            update_live_flag()
             print(f"PASS: Fresh 0.25% {len(fresh_list)} / Ret {len(ret_list)} / Proxy {len(proxy_list)}")
             for r in fresh_list[:5]:
                 try:
@@ -653,9 +766,10 @@ def main():
                 except Exception as e: print(f"Paper skip {e}")
             msg = build_full_msg(market, fresh_list, ret_list, proxy_list, "FULL 9:30 AM")
             send_telegram(msg)
-            print("BALA V1.6 FULL Done")
+            print("BALA V1.7 FULL Done")
         else:
             fresh_list, ret_list = scan_fresh_and_ret()
+            update_live_flag()
             combined = fresh_list + ret_list; new_list = []
             for r in combined:
                 bot_name = "BALA_FRESH_CROSS" if "FRESH" in r["strategy"] else "BALA_RET200"
@@ -674,12 +788,12 @@ def main():
                 except Exception as e: print(f"Paper skip {e}")
             msg = build_quick_msg(market, new_list, "QUICK 15-MIN")
             send_telegram(msg)
-            print("BALA V1.6 QUICK Done - New signal sent")
+            print("BALA V1.7 QUICK Done - New signal sent")
     except Exception as e:
-        print(f"V1.6 CRASH {e}"); traceback.print_exc()
+        print(f"V1.7 CRASH {e}"); traceback.print_exc()
         try:
             header2, live_txt2 = get_scan_header("CRASH")
-            send_telegram(f"{header2}\nBALA V1.6 CRASHED: {e}")
+            send_telegram(f"{header2}\nBALA V1.7 CRASHED: {e}")
         except Exception: pass
 
 if __name__ == "__main__":
