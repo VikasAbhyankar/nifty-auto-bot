@@ -1,15 +1,20 @@
-# MASTER V20.9 - FINAL CLEAN - BOT 1 = FINDER ONLY
+# MASTER V21.0 - FINAL CLEAN - BOT 1 = FINDER ONLY
 # Job: Find strongest 3 Swing stocks - EARLY ENTRY + SMALL SL + HIGH PROB
 # RUNS ANYTIME - No Time Guard - Manual or 9:55 AM Cron
 # Data: Upstox Live (Primary, V2 Analytical Token) + Yahoo Fallback | Telegram: You + Prashant + Nishant
 # Agents: Market, Data, TrueBala, WeeklyMTF, Risk, Messenger + BALA AVWP
 # PAPER TRADING ONLY - No live order, No real GTT. Virtual SL/T1/T2 tracked in paper_trades.csv
-# CHANGELOG V20.9: COMPLETE REWRITE
+# CHANGELOG V21.0:
+# - FIX CMP: Always use Upstox Live LTP as CMP, never stale daily close. Last candle Close forced to LTP.
+# - FIX ENTRY: Entry is AVWP zone (AVWP +-0.2%), not CMP blindly.
+# - FIX FILTER: If Live Price >1.0% away from Entry, stock is auto-filtered (TATAELXSI 4034 vs 3904 case).
+# - FIX SL: SL% must be 0.5% to 3.5%, else filtered.
+# - FIX MSG: Shows EntryGap% for authenticity check.
 # - FIX 1hour: Upstox only allows 1minute / 30minute, so 1h is now fetched as 30m and resampled to 1h
 # - FIX Missing symbols: If Upstox Master misses TATACARS / LTIM / FINOLEXIND / PRISMJOHNSON / ICICIPRULI, fallback to NSE EQUITY_L.csv ISIN
 # - Symbol list corrected, No hard ISIN overrides, Renamed symbols do not count as Fail
 # - Base v2, Token UPSTOX_ANALYTICAL_TOKEN
-# - Strategy logic unchanged from V20.5 / V20.6 / V20.7 / V20.8
+# - Strategy logic unchanged from V20.9 except authenticity fixes above
 import os, sys, time, math, json, traceback, csv, gzip, warnings, logging, urllib.parse, io
 warnings.filterwarnings("ignore")
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)
@@ -47,7 +52,7 @@ for fid in ["5239892901", "9000971028"]:
     if fid not in _raw_ids:
         _raw_ids.append(fid)
 CHAT_IDS = _raw_ids
-print(f"V20.9 Telegram Targets: {CHAT_IDS} | Upstox Enabled: {UPSTOX_ENABLED} | Token Len: {len(UPSTOX_TOKEN) if UPSTOX_TOKEN else 0} | Base: {UPSTOX_BASE}")
+print(f"V21.0 Telegram Targets: {CHAT_IDS} | Upstox Enabled: {UPSTOX_ENABLED} | Token Len: {len(UPSTOX_TOKEN) if UPSTOX_TOKEN else 0} | Base: {UPSTOX_BASE}")
 
 PAPER_FILE = "paper_trades.csv"
 PAPER_QTY = 100
@@ -182,7 +187,7 @@ def check_paper_trades():
         print(f"check_paper_trades err {e}")
         return updates
 
-# ========== V20.9 UPSTOX LAYER ==========
+# ========== V21.0 UPSTOX LAYER ==========
 _INSTRUMENT_MAP = {}
 _INSTRUMENT_LOADED = False
 _NSE_ISIN_MAP = {}
@@ -233,7 +238,6 @@ def load_instrument_map():
         return {}
 
 def load_nse_isin_map():
-    # V20.9: Second source for symbols missing in Upstox Master - NSE EQUITY_L.csv has SYMBOL + ISIN
     global _NSE_ISIN_MAP, _NSE_ISIN_LOADED
     if _NSE_ISIN_LOADED:
         return _NSE_ISIN_MAP
@@ -247,7 +251,6 @@ def load_nse_isin_map():
             print(f"NSE EQUITY_L download failed: {r.status_code}")
             return {}
         df = pd.read_csv(io.StringIO(r.text))
-        # Columns are SYMBOL, NAME OF COMPANY, SERIES, DATE OF LISTING, PAID UP VALUE, MARKET LOT, ISIN NUMBER, FACE VALUE
         sym_col = None
         isin_col = None
         for c in df.columns:
@@ -304,13 +307,11 @@ def to_upstox_key(symbol):
     for c in candidates:
         if c in m:
             return m[c]
-    # V20.9: Fallback to NSE ISIN map for symbols missing in Upstox Master
     nse_map = load_nse_isin_map()
     for c in candidates:
         if c in nse_map:
             isin = nse_map[c]
             key = f"NSE_EQ|{isin}"
-            # Cache it so next time it is found in instrument map
             _INSTRUMENT_MAP[c] = key
             _INSTRUMENT_MAP[base] = key
             return key
@@ -362,7 +363,6 @@ def resample_to_15m(df_1m):
         return None
 
 def resample_to_1h(df_30m):
-    # V20.9: 1h = 2 x 30m
     if df_30m is None or len(df_30m) < 2:
         return None
     try:
@@ -400,8 +400,6 @@ def get_upstox_candles(symbol, interval="day", days_back=365):
                 return None
             return resample_to_15m(df1)
         if interval == "1hour":
-            # V20.9 FIX: Upstox Intraday only allows 1minute / 30minute, NOT 1hour
-            # Fetch 30minute and resample to 1h
             url = f"{UPSTOX_BASE}/historical-candle/intraday/{ikey_enc}/30minute"
             r = requests.get(url, headers=upstox_headers(), timeout=20)
             if r.status_code != 200:
@@ -477,36 +475,40 @@ def flatten_df(df):
     df = df.rename(columns=cols)
     return df
 
+# V21.0 - get_data_safe with Live LTP forcing
 def get_data_safe(symbol, period="1y", interval="1d"):
     upstox_interval = "day"
     days_back = 365
     if interval == "1d":
-        upstox_interval = "day"
-        days_back = 365
+        upstox_interval = "day"; days_back = 365
     elif interval == "1wk":
-        upstox_interval = "week"
-        days_back = 730
+        upstox_interval = "week"; days_back = 730
     elif interval == "1mo":
-        upstox_interval = "month"
-        days_back = 1825
+        upstox_interval = "month"; days_back = 1825
     elif interval == "1h":
-        upstox_interval = "1hour"
-        days_back = 30
+        upstox_interval = "1hour"; days_back = 30
     elif interval == "30m":
-        upstox_interval = "30minute"
-        days_back = 5
+        upstox_interval = "30minute"; days_back = 5
+    live = None
+    if UPSTOX_ENABLED:
+        try:
+            live = upstox_live_price(to_upstox_key(symbol))
+        except Exception:
+            live = None
     if UPSTOX_ENABLED:
         df = get_upstox_candles(symbol, upstox_interval, days_back)
         if df is not None and len(df) >= 50:
-            try:
-                live = upstox_live_price(to_upstox_key(symbol))
-                if live and live > 0:
-                    old_close = safe_float(df["Close"].iloc[-1])
-                    if abs(live - old_close) / old_close * 100 < 5:
-                        df.loc[df.index[-1], "Close"] = live
-            except Exception:
-                pass
-            return flatten_df(df)
+            df = flatten_df(df)
+            if live and live > 0:
+                try:
+                    df.loc[df.index[-1], "Close"] = live
+                    df.loc[df.index[-1], "High"] = max(safe_float(df["High"].iloc[-1]), live)
+                    df.loc[df.index[-1], "Low"] = min(safe_float(df["Low"].iloc[-1]), live)
+                    df.attrs["live_cmp"] = live
+                    df.attrs["live_time"] = datetime.now(IST)
+                except Exception:
+                    pass
+            return df
         else:
             if interval != "1h":
                 print(f"Upstox fail {symbol} {interval} -> Yahoo fallback")
@@ -516,6 +518,12 @@ def get_data_safe(symbol, period="1y", interval="1d"):
         df = flatten_df(df)
         if df is None or len(df) < 50:
             return None
+        if live and live > 0:
+            try:
+                df.loc[df.index[-1], "Close"] = live
+                df.attrs["live_cmp"] = live
+            except Exception:
+                pass
         return df
     except Exception:
         return None
@@ -590,10 +598,11 @@ def calc_pivot(df):
     except Exception:
         return {"pp": 0, "r1": 0, "r2": 0, "s1": 0, "s2": 0, "r3": 0, "s3": 0, "prev_high": 0, "prev_low": 0, "prev_close": 0}
 
+# V21.0 - Entry is AVWP zone, not CMP
 def make_early_entry_small_sl(cmp_, avwp, atr, swing_low, ema20):
     if avwp and avwp > 0:
-        entry_low = round(min(avwp, cmp_) * 0.998, 2)
-        entry_high = round(cmp_, 2)
+        entry_low = round(avwp * 0.998, 2)
+        entry_high = round(avwp * 1.002, 2)
     else:
         entry_low = round(max(ema20, cmp_ * 0.995), 2)
         entry_high = round(cmp_, 2)
@@ -794,7 +803,16 @@ def analyze_from_df(symbol, df):
         df["E20"] = df["Close"].ewm(span=20, adjust=False).mean()
         df["E50"] = df["Close"].ewm(span=50, adjust=False).mean()
         df["E200"] = df["Close"].ewm(span=200, adjust=False).mean()
-        cmp_ = safe_float(df["Close"].iloc[-1])
+        # V21.0: Use Live LTP if available
+        live_cmp = 0
+        try:
+            if hasattr(df, "attrs") and df.attrs.get("live_cmp"):
+                live_cmp = safe_float(df.attrs.get("live_cmp"))
+        except Exception:
+            live_cmp = 0
+        cmp_ = live_cmp if live_cmp > 0 else safe_float(df["Close"].iloc[-1])
+        if cmp_ <= 0:
+            return None
         e8 = safe_float(df["E8"].iloc[-1])
         e20 = safe_float(df["E20"].iloc[-1])
         e50 = safe_float(df["E50"].iloc[-1])
@@ -1020,7 +1038,7 @@ def build_msg(market, results, bala_list, paper_updates=None):
     now_ist = datetime.now(IST)
     now_str = now_ist.strftime("%d-%m %I:%M %p IST")
     data_src = "Upstox Live" if UPSTOX_ENABLED else "Yahoo Fallback"
-    msg = f"MASTER V20.9 - {now_str} - DAY + SWING TRADING\nData: {data_src} | Upstox Success={UPSTOX_SUCCESS_COUNT} Fail={UPSTOX_FAIL_COUNT}\n"
+    msg = f"MASTER V21.0 - {now_str} - DAY + SWING TRADING\nData: {data_src} | Upstox Success={UPSTOX_SUCCESS_COUNT} Fail={UPSTOX_FAIL_COUNT}\n"
     msg += f"Market: {market['direction']} | Nifty:{market['nifty_cmp']:.0f} RSI:{market['nifty_rsi']:.0f} Bull:{market['bull_score']}/5\n"
     if market.get("overheated"):
         msg += "⚠️ NIFTY OVERHEATED (RSI>75) - Chase mat karo, Pullback / AVWP Entry ka wait karo\n"
@@ -1073,7 +1091,9 @@ def build_msg(market, results, bala_list, paper_updates=None):
             plan = swing_gtt_plan(r['entry_low'], r['entry_high'], r['sl'], r['t1'], r['t2'])
             tag = " 🟢 BALA AVWP" if r.get("bala_avwp") else ""
             fresh_tag = " 🔥 FRESH CROSS 15m" if r.get("is_fresh") else ""
-            msg += f"{i+1}. {r['symbol']} CMP:{r['cmp']:.0f} R:{r['final_rank']:.0f} P:{r['prob']:.0f}% W:{r['win']:.0f}%{tag}{fresh_tag}\n   Entry:{r['entry_low']:.0f}-{r['entry_high']:.0f} (Early) SL:{r['sl']:.0f} ({r.get('sl_pct', 0):.1f}%) T1:{r['t1']:.0f} T2:{r['t2']:.0f}\n"
+            entry_avg = (r['entry_low'] + r['entry_high']) / 2 if r['entry_low'] and r['entry_high'] else r['cmp']
+            gap = abs(r['cmp'] - entry_avg) / entry_avg * 100 if entry_avg > 0 else 99
+            msg += f"{i+1}. {r['symbol']} CMP:{r['cmp']:.0f} Gap:{gap:.1f}% R:{r['final_rank']:.0f} P:{r['prob']:.0f}% W:{r['win']:.0f}%{tag}{fresh_tag}\n   Entry:{r['entry_low']:.0f}-{r['entry_high']:.0f} (Early) SL:{r['sl']:.0f} ({r.get('sl_pct', 0):.1f}%) T1:{r['t1']:.0f} T2:{r['t2']:.0f}\n"
             if r.get("bala_data"):
                 bd = r["bala_data"]
                 msg += f"   AVWP:{bd['avwp']:.0f} SL_AVWP:{bd['sl_avwp']:.0f} RSI D:{bd['rsi_d']:.0f} M:{bd['rsi_m']:.0f} Early Entry\n"
@@ -1092,7 +1112,9 @@ def build_msg(market, results, bala_list, paper_updates=None):
         plan = swing_gtt_plan(r["entry_low"], r["entry_high"], r["sl"], r["t1"], r["t2"])
         tag = " 🟢 BALA AVWP" if r.get("bala_avwp") else ""
         fresh_tag = " 🔥 FRESH CROSS 15m" if r.get("is_fresh") else ""
-        msg += f"{i+1}. {r['symbol']}{tag}{fresh_tag} CMP:{r['cmp']:.0f} Entry:{r['entry_low']:.0f}-{r['entry_high']:.0f} SL:{r['sl']:.0f} ({r.get('sl_pct', 0):.1f}%) T1:{r['t1']:.0f} T2:{r['t2']:.0f}\n"
+        entry_avg2 = (r["entry_low"] + r["entry_high"]) / 2 if r["entry_low"] and r["entry_high"] else r["cmp"]
+        gap2 = abs(r["cmp"] - entry_avg2) / entry_avg2 * 100 if entry_avg2 > 0 else 99
+        msg += f"{i+1}. {r['symbol']}{tag}{fresh_tag} CMP:{r['cmp']:.0f} Gap:{gap2:.1f}% Entry:{r['entry_low']:.0f}-{r['entry_high']:.0f} SL:{r['sl']:.0f} ({r.get('sl_pct', 0):.1f}%) T1:{r['t1']:.0f} T2:{r['t2']:.0f}\n"
         msg += f"   PAPER: Buy Avg {plan['entry']:.0f} | SL GTT {plan['sl_gtt']:.0f} | T1 {plan['t1']:.0f} 50% | T2 {plan['t2']:.0f} 50% | Qty {PAPER_QTY} VIRTUAL - No real order | Risk/Trade: Rs {abs(plan['entry']-plan['sl_gtt'])*PAPER_QTY:.0f}\n"
     msg += "\nRule: Entry AVWP ke paas hi lo. SL max 0.8% hai. T1 pe 50% book, SL to Entry. Day Trade: Use T1 only. Swing: Hold till T2.\nPAPER ONLY: No real GTT placed in Upstox. Bot tracks SL/T1/T2 virtually in paper_trades.csv\n"
     msg += "\nBot 1 = Finder only. For real trade with Rs 5000 risk + exact qty, follow Bot 2 at 9:45 AM."
@@ -1100,7 +1122,7 @@ def build_msg(market, results, bala_list, paper_updates=None):
 
 def main():
     now_ist = datetime.now(IST)
-    print(f"V20.9 Start {now_ist.strftime('%d-%m-%Y %H:%M %A IST')} Scan:DAY_SWING Chats:{CHAT_IDS}")
+    print(f"V21.0 Start {now_ist.strftime('%d-%m-%Y %H:%M %A IST')} Scan:DAY_SWING Chats:{CHAT_IDS}")
     try:
         load_instrument_map()
         load_nse_isin_map()
@@ -1120,7 +1142,7 @@ def main():
             f_weekly = ex.submit(WeeklyAgent().run, list(data_dict.keys()))
             tb_list = f_tb.result()
             bala_list = f_weekly.result()
-        print("V20.9 Bala AVWP check Top 30 - With Strong Trend + Fresh Cross...")
+        print("V21.0 Bala AVWP check Top 30 - With Strong Trend + Fresh Cross...")
         for r in tb_list[:30]:
             try:
                 df_d = data_dict.get(r["symbol"])
@@ -1153,6 +1175,28 @@ def main():
                 if r.get("is_fresh"):
                     r["final_rank"] = round(r["final_rank"] + 15, 1)
         final_list = sorted(final_list, key=lambda x: x["final_rank"], reverse=True)
+        # V21.0 AUTHENTICITY FILTER - Drop stocks where Entry is not hittable today
+        filtered = []
+        for r in final_list:
+            try:
+                entry_avg = (safe_float(r.get("entry_low")) + safe_float(r.get("entry_high"))) / 2
+                cmp_v = safe_float(r.get("cmp"))
+                if entry_avg <= 0 or cmp_v <= 0:
+                    continue
+                dist_pct = abs(cmp_v - entry_avg) / entry_avg * 100
+                if dist_pct > 1.0:
+                    print(f"V21.0 FILTER OUT {r['symbol']} CMP {cmp_v:.0f} Entry {entry_avg:.0f} Dist {dist_pct:.1f}% - Not hittable")
+                    continue
+                sl_pct_v = safe_float(r.get("sl_pct"))
+                if not (0.5 <= sl_pct_v <= 3.5):
+                    print(f"V21.0 FILTER OUT {r['symbol']} SL% {sl_pct_v:.1f}% - Invalid risk")
+                    continue
+                filtered.append(r)
+            except Exception as e:
+                print(f"V21.0 filter err {r.get('symbol')} {e}")
+                continue
+        final_list = filtered
+        print(f"V21.0 Filtered: {len(filtered)} valid / {len(tb_list)} total")
         if len(final_list) > 0:
             for r in final_list[:3]:
                 try:
@@ -1161,12 +1205,12 @@ def main():
                 except Exception as e:
                     print(f"Paper record skip {r.get('symbol')} {e}")
         MessengerAgent().run(market, final_list, bala_list, paper_updates=paper_updates)
-        print(f"V20.9 All Agents Done | Upstox Final: Success={UPSTOX_SUCCESS_COUNT} Fail={UPSTOX_FAIL_COUNT}")
+        print(f"V21.0 All Agents Done | Upstox Final: Success={UPSTOX_SUCCESS_COUNT} Fail={UPSTOX_FAIL_COUNT}")
     except Exception as e:
-        print(f"V20.9 CRASH {e}")
+        print(f"V21.0 CRASH {e}")
         traceback.print_exc()
         try:
-            send_telegram(f"MASTER V20.9 CRASHED but handled: {e} Time: {now_ist}")
+            send_telegram(f"MASTER V21.0 CRASHED but handled: {e} Time: {now_ist}")
         except Exception:
             pass
 
