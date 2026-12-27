@@ -161,6 +161,14 @@ def main():
     out.to_csv("pf_filtered_tomorrow.csv", index=False)
     print(out[['Symbol', 'Source', 'PF_Clean_45', 'Anchor_15', 'Super_Pattern', 'Verdict']].to_string())
     print("Saved pf_filtered_tomorrow.csv")
-
+    # --- Telegram message ---
+    lines = ["PF Filter - Tomorrow Paper\n"]
+    for _, r in out.iterrows():
+        lines.append(f"{r['Symbol']}: {r['Verdict']} | Clean:{r['PF_Clean_45']} Anchor:{r['Anchor_15']} Super:{r['Super_Pattern']} | Entry:{r.get('Entry','')} SL:{r['PF_SL']} T1:{r['PF_T1']} T2:{r['PF_T2']} Qty:{r['PF_Qty']} | Source:{r['Source']}")
+    lines.append("\nRule: Only TAKE = Paper Trade. No TAKE = No Trade.")
+    msg = "\n".join(lines)
+    with open("telegram_message.txt", "w") as f:
+        f.write(msg)
+    print(msg)
 if __name__ == "__main__":
     main()
