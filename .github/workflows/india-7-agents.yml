@@ -20,7 +20,7 @@ jobs:
       - name: Install Dependencies
         run: pip install pandas numpy yfinance requests pytz
 
-      - name: Run India 7 Agents
+      - name: Run india_engine_7_agents.py
         env:
           TELEGRAM_FNO_BOT_TOKEN: ${{ secrets.TELEGRAM_FNO_BOT_TOKEN }}
           TELEGRAM_FNO_CHAT_ID: ${{ secrets.TELEGRAM_FNO_CHAT_ID }}
